@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppDatabase,
   DailyLog,
@@ -18,7 +18,9 @@ import {
 import {
   createDefaultDatabase,
   loadDatabase,
+  readMirroredGeminiKey,
   saveDatabase,
+  writeMirroredGeminiKey,
 } from './storage/db';
 import { getTodayDateStr } from './utils/dateUtils';
 import { HeaderNav } from './components/HeaderNav';
@@ -32,6 +34,7 @@ import {
   discoverGeminiModels,
   parseVoiceCommandWithGemini,
 } from './services/geminiService';
+import { GeminiProvider } from './context/GeminiContext';
 
 function getOrInitDayLog(
   logs: Record<string, DailyLog>,
@@ -50,11 +53,15 @@ function getOrInitDayLog(
 
 export default function App() {
   const [database, setDatabase] = useState<AppDatabase | null>(null);
+  const [geminiApiKey, setGeminiApiKey] = useState<string>(() => readMirroredGeminiKey());
   const [activeTab, setActiveTab] = useState<NavTab>('today');
   const [previewActions, setPreviewActions] = useState<ParsedVoiceAction[]>([]);
+  const [processTrigger, setProcessTrigger] = useState(0);
   const pwaInstall = usePWAInstall();
   const isOnline = useOnlineStatus();
 
+  const latestDbRef = useRef<AppDatabase | null>(database);
+  latestDbRef.current = database;
   const processingQueueRef = useRef(false);
   const discoveredKeyRef = useRef<string | null>(null);
 
@@ -62,7 +69,13 @@ export default function App() {
     let mounted = true;
     loadDatabase().then((db) => {
       if (mounted) {
-        setDatabase(db);
+        const resolvedKey = (db.geminiConfig.apiKey || readMirroredGeminiKey()).trim();
+        writeMirroredGeminiKey(resolvedKey);
+        setGeminiApiKey(resolvedKey);
+        setDatabase({
+          ...db,
+          geminiConfig: { ...db.geminiConfig, apiKey: resolvedKey },
+        });
       }
     });
     return () => {
@@ -91,18 +104,74 @@ export default function App() {
 
   const handleUpdateGeminiConfig = useCallback(
     (patch: Partial<GeminiConfig>) => {
+      const normalizedPatch =
+        patch.apiKey !== undefined ? { ...patch, apiKey: patch.apiKey.trim() } : patch;
+      if (normalizedPatch.apiKey !== undefined) {
+        setGeminiApiKey(normalizedPatch.apiKey);
+        writeMirroredGeminiKey(normalizedPatch.apiKey);
+      }
       mutateDb((prev) => ({
         ...prev,
         geminiConfig: {
           ...prev.geminiConfig,
-          ...patch,
-          cooldowns: patch.cooldowns ?? prev.geminiConfig.cooldowns,
-          cachedModels: patch.cachedModels ?? prev.geminiConfig.cachedModels,
+          ...normalizedPatch,
+          cooldowns: normalizedPatch.cooldowns ?? prev.geminiConfig.cooldowns,
+          cachedModels: normalizedPatch.cachedModels ?? prev.geminiConfig.cachedModels,
         },
       }));
     },
     [mutateDb]
   );
+
+  const handleSaveGeminiApiKey = useCallback(async (rawKey: string) => {
+    const trimmed = rawKey.trim();
+    writeMirroredGeminiKey(trimmed);
+    setGeminiApiKey(trimmed);
+    discoveredKeyRef.current = null;
+
+    const current = latestDbRef.current;
+    if (current) {
+      const keyChanged = current.geminiConfig.apiKey.trim() !== trimmed;
+      const nextPending = trimmed
+        ? current.pendingVoiceCommands.map((cmd) =>
+            cmd.status === 'failed'
+              ? { ...cmd, status: 'pending' as const, error: undefined }
+              : cmd
+          )
+        : current.pendingVoiceCommands;
+
+      const nextDb: AppDatabase = {
+        ...current,
+        geminiConfig: {
+          ...current.geminiConfig,
+          apiKey: trimmed,
+          cooldowns: {},
+          ...(trimmed
+            ? keyChanged
+              ? { cachedModels: [], activeModelId: undefined, modelsFetchedAt: undefined }
+              : {}
+            : { cachedModels: [], activeModelId: undefined, modelsFetchedAt: undefined }),
+        },
+        pendingVoiceCommands: nextPending,
+      };
+      latestDbRef.current = nextDb;
+      setDatabase(nextDb);
+      await saveDatabase(nextDb);
+    }
+    setProcessTrigger((n) => n + 1);
+  }, []);
+
+  const handleRetryPendingCommands = useCallback(() => {
+    mutateDb((prev) => ({
+      ...prev,
+      pendingVoiceCommands: prev.pendingVoiceCommands.map((cmd) =>
+        cmd.status === 'failed'
+          ? { ...cmd, status: 'pending' as const, error: undefined }
+          : cmd
+      ),
+    }));
+    setProcessTrigger((n) => n + 1);
+  }, [mutateDb]);
 
   const handleQueueCommand = useCallback(
     (transcript: string) => {
@@ -220,15 +289,12 @@ export default function App() {
     [mutateDb]
   );
 
-  const latestDbRef = useRef<AppDatabase | null>(database);
-  latestDbRef.current = database;
-
   const isDbLoaded = Boolean(database);
-  const currentApiKey = database?.geminiConfig.apiKey.trim() || '';
+  const currentApiKey = geminiApiKey.trim();
   const pendingCount =
     database?.pendingVoiceCommands.filter((c) => c.status === 'pending').length ?? 0;
 
-  // Auto-discover available Gemini models & auto-process offline queued voice commands when back online
+  // Auto-discover available Gemini models & auto-process offline queued voice commands when back online or when key is saved
   useEffect(() => {
     if (!isDbLoaded || !isOnline || !currentApiKey) return;
     const dbSnapshot = latestDbRef.current;
@@ -249,7 +315,7 @@ export default function App() {
           });
         })
         .catch(() => {
-          // Allow user to retry manually from Settings
+          // Real errors are shown directly in Test Connection or active AI actions
         });
     }
 
@@ -265,7 +331,10 @@ export default function App() {
 
     void (async () => {
       try {
-        let runningConfig = dbSnapshot.geminiConfig;
+        let runningConfig: GeminiConfig = {
+          ...dbSnapshot.geminiConfig,
+          apiKey: currentApiKey,
+        };
         const resolvedIds = new Set<string>();
         const failedUpdates = new Map<string, string>();
         const collectedActions: ParsedVoiceAction[] = [];
@@ -281,7 +350,7 @@ export default function App() {
               chapters: latestDbRef.current?.chapters || dbSnapshot.chapters,
               todayStr,
               onConfigUpdate: (patch) => {
-                runningConfig = { ...runningConfig, ...patch };
+                runningConfig = { ...runningConfig, ...patch, apiKey: currentApiKey };
                 handleUpdateGeminiConfig(patch);
               },
             });
@@ -298,9 +367,9 @@ export default function App() {
               );
             }
           } catch (err) {
-            const msg = err instanceof Error ? err.message : 'Failed';
+            const msg = err instanceof Error ? err.message : String(err);
             if (msg === 'OFFLINE') break;
-            failedUpdates.set(cmd.id, msg.slice(0, 200));
+            failedUpdates.set(cmd.id, msg.slice(0, 260));
           }
         }
 
@@ -324,7 +393,15 @@ export default function App() {
         processingQueueRef.current = false;
       }
     })();
-  }, [isDbLoaded, isOnline, currentApiKey, pendingCount, handleUpdateGeminiConfig, mutateDb]);
+  }, [
+    isDbLoaded,
+    isOnline,
+    currentApiKey,
+    pendingCount,
+    processTrigger,
+    handleUpdateGeminiConfig,
+    mutateDb,
+  ]);
 
   const handleToggleLanguage = () => {
     mutateDb((prev) => ({
@@ -632,8 +709,15 @@ export default function App() {
   };
 
   const handleImportDatabase = (importedDb: AppDatabase) => {
-    setDatabase(importedDb);
-    void saveDatabase(importedDb);
+    const importedKey = (importedDb.geminiConfig.apiKey || readMirroredGeminiKey()).trim();
+    writeMirroredGeminiKey(importedKey);
+    setGeminiApiKey(importedKey);
+    const syncedDb: AppDatabase = {
+      ...importedDb,
+      geminiConfig: { ...importedDb.geminiConfig, apiKey: importedKey },
+    };
+    setDatabase(syncedDb);
+    void saveDatabase(syncedDb);
   };
 
   const handleResetDatabase = () => {
@@ -647,6 +731,37 @@ export default function App() {
     });
   };
 
+  const unifiedGeminiConfig = useMemo<GeminiConfig>(
+    () => ({
+      ...(database?.geminiConfig ?? {
+        apiKey: '',
+        cachedModels: [],
+        cooldowns: {},
+      }),
+      apiKey: currentApiKey,
+    }),
+    [database?.geminiConfig, currentApiKey]
+  );
+
+  const geminiContextValue = useMemo(
+    () => ({
+      geminiApiKey: currentApiKey,
+      geminiConfig: unifiedGeminiConfig,
+      isOnline,
+      saveGeminiApiKey: handleSaveGeminiApiKey,
+      updateGeminiConfig: handleUpdateGeminiConfig,
+      retryPendingCommands: handleRetryPendingCommands,
+    }),
+    [
+      currentApiKey,
+      unifiedGeminiConfig,
+      isOnline,
+      handleSaveGeminiApiKey,
+      handleUpdateGeminiConfig,
+      handleRetryPendingCommands,
+    ]
+  );
+
   if (!database) {
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6">
@@ -659,94 +774,87 @@ export default function App() {
   const { language, theme, focusMode } = database.settings;
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-24 md:pb-12">
-      <HeaderNav
-        activeTab={activeTab}
-        onTabChange={setActiveTab}
-        language={language}
-        onToggleLanguage={handleToggleLanguage}
-        theme={theme}
-        onToggleTheme={handleToggleTheme}
-        isOnline={isOnline}
-        geminiConfig={database.geminiConfig}
-      />
+    <GeminiProvider value={geminiContextValue}>
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-24 md:pb-12">
+        <HeaderNav
+          activeTab={activeTab}
+          onTabChange={setActiveTab}
+          language={language}
+          onToggleLanguage={handleToggleLanguage}
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
+        />
 
-      <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-4 sm:pt-6">
-        {activeTab === 'today' && (
-          <TodayView
-            chapters={database.chapters}
-            dailyLogs={database.dailyLogs}
-            focusMode={focusMode}
-            language={language}
-            isOnline={isOnline}
-            geminiConfig={database.geminiConfig}
-            pendingCommands={database.pendingVoiceCommands}
-            previewActions={previewActions}
-            onSetPreviewActions={setPreviewActions}
-            onQueueCommand={handleQueueCommand}
-            onRemoveQueuedCommand={handleRemoveQueuedCommand}
-            onApplyVoiceActions={handleApplyVoiceActions}
-            onUpdateGeminiConfig={handleUpdateGeminiConfig}
-            onChangeFocusMode={handleChangeFocusMode}
-            onAddChapterToDate={handleAddChapterToDate}
-            onRemoveChapterFromDate={handleRemoveChapterFromDate}
-            onToggleTodayComplete={(chId) => handleToggleDateComplete(todayStr, chId)}
-            onIncrementRevision={handleIncrementRevision}
-            onUpdateChapterNotes={(id, notes) => handleUpdateChapter(id, { notes })}
-            onUpdateDayNote={handleUpdateDayNote}
-          />
-        )}
+        <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-4 sm:pt-6">
+          {activeTab === 'today' && (
+            <TodayView
+              chapters={database.chapters}
+              dailyLogs={database.dailyLogs}
+              focusMode={focusMode}
+              language={language}
+              pendingCommands={database.pendingVoiceCommands}
+              previewActions={previewActions}
+              onSetPreviewActions={setPreviewActions}
+              onQueueCommand={handleQueueCommand}
+              onRemoveQueuedCommand={handleRemoveQueuedCommand}
+              onApplyVoiceActions={handleApplyVoiceActions}
+              onChangeFocusMode={handleChangeFocusMode}
+              onAddChapterToDate={handleAddChapterToDate}
+              onRemoveChapterFromDate={handleRemoveChapterFromDate}
+              onToggleTodayComplete={(chId) => handleToggleDateComplete(todayStr, chId)}
+              onIncrementRevision={handleIncrementRevision}
+              onUpdateChapterNotes={(id, notes) => handleUpdateChapter(id, { notes })}
+              onUpdateDayNote={handleUpdateDayNote}
+            />
+          )}
 
-        {activeTab === 'syllabus' && (
-          <SyllabusView
-            chapters={database.chapters}
-            focusMode={focusMode}
-            language={language}
-            isOnline={isOnline}
-            geminiConfig={database.geminiConfig}
-            onUpdateGeminiConfig={handleUpdateGeminiConfig}
-            onChangeFocusMode={handleChangeFocusMode}
-            onUpdateChapter={handleUpdateChapter}
-            onIncrementRevision={handleIncrementRevision}
-            onDecrementRevision={handleDecrementRevision}
-            onScheduleChapter={handleAddChapterToDate}
-            onAddChapter={handleAddChapter}
-            onEditChapter={handleEditChapter}
-            onDeleteChapter={handleDeleteChapter}
-          />
-        )}
+          {activeTab === 'syllabus' && (
+            <SyllabusView
+              chapters={database.chapters}
+              focusMode={focusMode}
+              language={language}
+              onChangeFocusMode={handleChangeFocusMode}
+              onUpdateChapter={handleUpdateChapter}
+              onIncrementRevision={handleIncrementRevision}
+              onDecrementRevision={handleDecrementRevision}
+              onScheduleChapter={handleAddChapterToDate}
+              onAddChapter={handleAddChapter}
+              onEditChapter={handleEditChapter}
+              onDeleteChapter={handleDeleteChapter}
+            />
+          )}
 
-        {activeTab === 'calendar' && (
-          <CalendarView
-            chapters={database.chapters}
-            dailyLogs={database.dailyLogs}
-            focusMode={focusMode}
-            language={language}
-            onAddChapterToDate={handleAddChapterToDate}
-            onRemoveChapterFromDate={handleRemoveChapterFromDate}
-            onRescheduleChapter={handleRescheduleChapter}
-            onToggleDateComplete={handleToggleDateComplete}
-            onIncrementRevision={handleIncrementRevision}
-            onUpdateDayNote={handleUpdateDayNote}
-          />
-        )}
+          {activeTab === 'calendar' && (
+            <CalendarView
+              chapters={database.chapters}
+              dailyLogs={database.dailyLogs}
+              focusMode={focusMode}
+              language={language}
+              onAddChapterToDate={handleAddChapterToDate}
+              onRemoveChapterFromDate={handleRemoveChapterFromDate}
+              onRescheduleChapter={handleRescheduleChapter}
+              onToggleDateComplete={handleToggleDateComplete}
+              onIncrementRevision={handleIncrementRevision}
+              onUpdateDayNote={handleUpdateDayNote}
+            />
+          )}
 
-        {activeTab === 'progress' && (
-          <ProgressSettingsView
-            database={database}
-            pwaInstall={pwaInstall}
-            isOnline={isOnline}
-            onUpdateGeminiConfig={handleUpdateGeminiConfig}
-            onChangeLanguage={handleChangeLanguage}
-            onChangeTheme={handleChangeTheme}
-            onChangeFocusMode={handleChangeFocusMode}
-            onIncrementRevision={handleIncrementRevision}
-            onImportDatabase={handleImportDatabase}
-            onResetDatabase={handleResetDatabase}
-          />
-        )}
-      </main>
-    </div>
+          {activeTab === 'progress' && (
+            <ProgressSettingsView
+              database={database}
+              pwaInstall={pwaInstall}
+              onChangeLanguage={handleChangeLanguage}
+              onChangeTheme={handleChangeTheme}
+              onChangeFocusMode={handleChangeFocusMode}
+              onIncrementRevision={handleIncrementRevision}
+              onImportDatabase={handleImportDatabase}
+              onResetDatabase={handleResetDatabase}
+            />
+          )}
+        </main>
+      </div>
+    </GeminiProvider>
   );
 }
+
 

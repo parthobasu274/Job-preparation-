@@ -22,6 +22,30 @@ const STORE_NAME = 'app_state';
 const RECORD_KEY = 'main';
 const FALLBACK_LS_KEY = 'jobprep_fallback_state';
 const THEME_LS_KEY = 'jobprep_theme';
+export const GEMINI_API_KEY_LS_KEY = 'jobprep_gemini_api_key';
+
+export function readMirroredGeminiKey(): string {
+  try {
+    if (typeof window === 'undefined') return '';
+    return (window.localStorage.getItem(GEMINI_API_KEY_LS_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function writeMirroredGeminiKey(apiKey: string): void {
+  try {
+    if (typeof window === 'undefined') return;
+    const trimmed = apiKey.trim();
+    if (trimmed) {
+      window.localStorage.setItem(GEMINI_API_KEY_LS_KEY, trimmed);
+    } else {
+      window.localStorage.removeItem(GEMINI_API_KEY_LS_KEY);
+    }
+  } catch {
+    // Ignore storage errors in restricted modes
+  }
+}
 
 export function createDefaultGeminiConfig(): GeminiConfig {
   return {
@@ -65,6 +89,31 @@ function openDB(): Promise<IDBDatabase> {
   });
 }
 
+function reconcileMirroredApiKey(db: AppDatabase): { db: AppDatabase; changed: boolean } {
+  const idbKey = db.geminiConfig.apiKey.trim();
+  const lsKey = readMirroredGeminiKey();
+
+  if (idbKey) {
+    if (lsKey !== idbKey) writeMirroredGeminiKey(idbKey);
+    return {
+      db:
+        idbKey !== db.geminiConfig.apiKey
+          ? { ...db, geminiConfig: { ...db.geminiConfig, apiKey: idbKey } }
+          : db,
+      changed: idbKey !== db.geminiConfig.apiKey,
+    };
+  }
+
+  if (lsKey) {
+    return {
+      db: { ...db, geminiConfig: { ...db.geminiConfig, apiKey: lsKey } },
+      changed: true,
+    };
+  }
+
+  return { db, changed: false };
+}
+
 export async function loadDatabase(): Promise<AppDatabase> {
   try {
     const db = await openDB();
@@ -80,8 +129,12 @@ export async function loadDatabase(): Promise<AppDatabase> {
     if (record && typeof record === 'object') {
       const validated = sanitizeDatabase(record);
       if (validated) {
-        syncThemeLocalStorage(validated.settings.theme);
-        return validated;
+        const reconciled = reconcileMirroredApiKey(validated);
+        syncThemeLocalStorage(reconciled.db.settings.theme);
+        if (reconciled.changed) {
+          void saveDatabase(reconciled.db);
+        }
+        return reconciled.db;
       }
     }
   } catch {
@@ -94,8 +147,9 @@ export async function loadDatabase(): Promise<AppDatabase> {
       const parsed: unknown = JSON.parse(raw);
       const validated = sanitizeDatabase(parsed);
       if (validated) {
-        syncThemeLocalStorage(validated.settings.theme);
-        return validated;
+        const reconciled = reconcileMirroredApiKey(validated);
+        syncThemeLocalStorage(reconciled.db.settings.theme);
+        return reconciled.db;
       }
     }
   } catch {
@@ -103,17 +157,24 @@ export async function loadDatabase(): Promise<AppDatabase> {
   }
 
   const fresh = createDefaultDatabase();
-  await saveDatabase(fresh);
-  return fresh;
+  const reconciled = reconcileMirroredApiKey(fresh);
+  await saveDatabase(reconciled.db);
+  return reconciled.db;
 }
 
 export async function saveDatabase(data: AppDatabase): Promise<void> {
+  const trimmedKey = data.geminiConfig.apiKey.trim();
   const payload: AppDatabase = {
     ...data,
+    geminiConfig: {
+      ...data.geminiConfig,
+      apiKey: trimmedKey,
+    },
     updatedAt: new Date().toISOString(),
   };
 
   syncThemeLocalStorage(payload.settings.theme);
+  writeMirroredGeminiKey(trimmedKey);
 
   // Always write compact fallback copy for resilience
   try {

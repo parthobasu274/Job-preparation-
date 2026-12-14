@@ -72,21 +72,33 @@ export async function discoverGeminiModels(apiKey: string): Promise<GeminiModelI
     throw new Error('API key is empty.');
   }
 
-  const res = await fetch(
-    `${BASE_API}/models?key=${encodeURIComponent(trimmedKey)}&pageSize=100`
-  );
+  let res: Response;
+  try {
+    res = await fetch(
+      `${BASE_API}/models?key=${encodeURIComponent(trimmedKey)}&pageSize=100`
+    );
+  } catch (networkErr) {
+    const reason = networkErr instanceof Error ? networkErr.message : String(networkErr);
+    throw new Error(`Network error while contacting Gemini API: ${reason}`);
+  }
 
   if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
+    let detail = res.statusText || 'Request failed';
+    let errStatus = '';
     try {
       const errJson = (await res.json()) as { error?: { message?: string; status?: string } };
       if (errJson?.error?.message) {
         detail = errJson.error.message;
       }
+      if (errJson?.error?.status) {
+        errStatus = errJson.error.status;
+      }
     } catch {
       // Ignore parse error
     }
-    throw new Error(detail);
+    throw new Error(
+      `HTTP ${res.status}${errStatus ? ` (${errStatus})` : ''}: ${detail}`
+    );
   }
 
   const data = (await res.json()) as { models?: RawModelEntry[] };
@@ -124,6 +136,7 @@ export interface GeminiPart {
 
 export interface CallGeminiParams {
   config: GeminiConfig;
+  apiKey?: string;
   parts: GeminiPart[];
   systemInstruction?: string;
   responseMimeType?: 'text/plain' | 'application/json';
@@ -139,13 +152,14 @@ export interface CallGeminiResult {
 
 export async function callGeminiWithFallback({
   config,
+  apiKey: explicitApiKey,
   parts,
   systemInstruction,
   responseMimeType = 'text/plain',
   requireMultimodal = false,
   onConfigUpdate,
 }: CallGeminiParams): Promise<CallGeminiResult> {
-  const apiKey = config.apiKey.trim();
+  const apiKey = (explicitApiKey ?? config.apiKey).trim();
   if (!apiKey) {
     throw new Error('NO_API_KEY');
   }
@@ -230,7 +244,7 @@ export async function callGeminiWithFallback({
       );
 
       if (!res.ok) {
-        let errText = `HTTP ${res.status}`;
+        let errText = res.statusText || 'Request failed';
         let errStatus = '';
         try {
           const errJson = (await res.json()) as {
@@ -242,15 +256,19 @@ export async function callGeminiWithFallback({
           // Ignore JSON parse error
         }
 
+        const formattedErr = `${model.id} [HTTP ${res.status}${
+          errStatus ? ` ${errStatus}` : ''
+        }]: ${errText}`;
+
         // Key invalid / permission denied -> abort immediately
         if (
           res.status === 400 &&
           /API_KEY_INVALID|API key not valid/i.test(errText)
         ) {
-          throw new Error(errText);
+          throw new Error(formattedErr);
         }
         if (res.status === 403 && /PERMISSION_DENIED/i.test(errStatus + errText)) {
-          throw new Error(errText);
+          throw new Error(formattedErr);
         }
 
         // 429 Quota / Rate-limit -> 65s cooldown, try next model
@@ -260,26 +278,26 @@ export async function callGeminiWithFallback({
           /quota|rate limit/i.test(errText)
         ) {
           nextCooldowns[model.id] = Date.now() + 65_000;
-          lastErrorMessage = `${model.id}: ${errText}`;
+          lastErrorMessage = formattedErr;
           continue;
         }
 
         // 404 Model unavailable -> 15m cooldown, try next model
         if (res.status === 404 || errStatus === 'NOT_FOUND') {
           nextCooldowns[model.id] = Date.now() + 15 * 60_000;
-          lastErrorMessage = `${model.id}: ${errText}`;
+          lastErrorMessage = formattedErr;
           continue;
         }
 
         // Transient 5xx -> 30s cooldown, try next model
         if (res.status >= 500) {
           nextCooldowns[model.id] = Date.now() + 30_000;
-          lastErrorMessage = `${model.id}: ${errText}`;
+          lastErrorMessage = formattedErr;
           continue;
         }
 
         // Other 400 (e.g. unsupported MIME/config for a specific model) -> try next model
-        lastErrorMessage = `${model.id}: ${errText}`;
+        lastErrorMessage = formattedErr;
         continue;
       }
 

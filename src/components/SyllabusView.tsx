@@ -18,7 +18,6 @@ import {
   ChapterStatus,
   ExamScope,
   FocusMode,
-  GeminiConfig,
   Language,
   SubGroupId,
   SubjectId,
@@ -37,9 +36,6 @@ interface SyllabusViewProps {
   chapters: SyllabusChapter[];
   focusMode: FocusMode;
   language: Language;
-  isOnline: boolean;
-  geminiConfig: GeminiConfig;
-  onUpdateGeminiConfig: (patch: Partial<GeminiConfig>) => void;
   onChangeFocusMode: (mode: FocusMode) => void;
   onUpdateChapter: (id: string, patch: Partial<SyllabusChapter>) => void;
   onIncrementRevision: (id: string) => void;
@@ -82,9 +78,6 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
   chapters,
   focusMode,
   language,
-  isOnline,
-  geminiConfig,
-  onUpdateGeminiConfig,
   onChangeFocusMode,
   onUpdateChapter,
   onIncrementRevision,
@@ -356,8 +349,6 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
             {/* AI Tools: Memory Hook / Compare + Photo-to-Note (visible when online + API key) */}
             <ChapterAiTools
               chapter={ch}
-              geminiConfig={geminiConfig}
-              isOnline={isOnline}
               language={language}
               onAppendToNotes={(chapterId, appendedText) => {
                 const target = chapters.find((item) => item.id === chapterId);
@@ -367,7 +358,6 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
                   : appendedText;
                 onUpdateChapter(chapterId, { notes: combined });
               }}
-              onUpdateGeminiConfig={onUpdateGeminiConfig}
             />
 
             {/* Chapter Notes */}

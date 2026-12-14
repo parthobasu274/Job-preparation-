@@ -12,7 +12,6 @@ import {
 import {
   DailyLog,
   FocusMode,
-  GeminiConfig,
   Language,
   ParsedVoiceAction,
   PendingVoiceCommand,
@@ -25,21 +24,19 @@ import { FocusModeBar } from './FocusModeBar';
 import { ChapterPickerModal } from './ChapterPickerModal';
 import { SmartRevisionAlert } from './SmartRevisionAlert';
 import { VoiceCommandLogger } from './VoiceCommandLogger';
+import { useGemini } from '../context/GeminiContext';
 
 interface TodayViewProps {
   chapters: SyllabusChapter[];
   dailyLogs: Record<string, DailyLog>;
   focusMode: FocusMode;
   language: Language;
-  isOnline: boolean;
-  geminiConfig: GeminiConfig;
   pendingCommands: PendingVoiceCommand[];
   previewActions: ParsedVoiceAction[];
   onSetPreviewActions: (actions: ParsedVoiceAction[]) => void;
   onQueueCommand: (transcript: string) => void;
   onRemoveQueuedCommand: (id: string) => void;
   onApplyVoiceActions: (actions: ParsedVoiceAction[]) => void;
-  onUpdateGeminiConfig: (patch: Partial<GeminiConfig>) => void;
   onChangeFocusMode: (mode: FocusMode) => void;
   onAddChapterToDate: (dateStr: string, chapterId: string) => void;
   onRemoveChapterFromDate: (dateStr: string, chapterId: string) => void;
@@ -54,15 +51,12 @@ export const TodayView: React.FC<TodayViewProps> = ({
   dailyLogs,
   focusMode,
   language,
-  isOnline,
-  geminiConfig,
   pendingCommands,
   previewActions,
   onSetPreviewActions,
   onQueueCommand,
   onRemoveQueuedCommand,
   onApplyVoiceActions,
-  onUpdateGeminiConfig,
   onChangeFocusMode,
   onAddChapterToDate,
   onRemoveChapterFromDate,
@@ -72,7 +66,8 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onUpdateDayNote,
 }) => {
   const t = TEXT[language];
-  const hasApiKey = Boolean(geminiConfig.apiKey.trim());
+  const { geminiApiKey, geminiConfig, isOnline } = useGemini();
+  const hasApiKey = Boolean(geminiApiKey.trim());
   const activeModel =
     geminiConfig.activeModelId || geminiConfig.cachedModels[0]?.id || '';
   const todayStr = getTodayDateStr();
@@ -162,11 +157,8 @@ export const TodayView: React.FC<TodayViewProps> = ({
       <SmartRevisionAlert
         chapters={chapters}
         focusMode={focusMode}
-        geminiConfig={geminiConfig}
-        isOnline={isOnline}
         language={language}
         onIncrementRevision={onIncrementRevision}
-        onUpdateGeminiConfig={onUpdateGeminiConfig}
       />
 
       {/* Today Header & Progress Card */}
@@ -230,8 +222,6 @@ export const TodayView: React.FC<TodayViewProps> = ({
 
       <VoiceCommandLogger
         chapters={chapters}
-        geminiConfig={geminiConfig}
-        isOnline={isOnline}
         language={language}
         pendingCommands={pendingCommands}
         previewActions={previewActions}
@@ -239,7 +229,6 @@ export const TodayView: React.FC<TodayViewProps> = ({
         onQueueCommand={onQueueCommand}
         onRemoveQueuedCommand={onRemoveQueuedCommand}
         onApplyActions={onApplyVoiceActions}
-        onUpdateGeminiConfig={onUpdateGeminiConfig}
       />
 
       {/* Main Content Grid: Queue + Daily Note/Upcoming */}

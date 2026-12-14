@@ -4,13 +4,13 @@ import {
   Clock,
   Mic,
   MicOff,
+  RotateCw,
   Send,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import {
-  GeminiConfig,
   Language,
   ParsedVoiceAction,
   PendingVoiceCommand,
@@ -23,6 +23,7 @@ import {
 } from '../services/geminiService';
 import { blobToBase64 } from '../utils/imageCompress';
 import { getTodayDateStr } from '../utils/dateUtils';
+import { useGemini } from '../context/GeminiContext';
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -49,8 +50,6 @@ interface SpeechRecognitionLike {
 
 interface VoiceCommandLoggerProps {
   chapters: SyllabusChapter[];
-  geminiConfig: GeminiConfig;
-  isOnline: boolean;
   language: Language;
   pendingCommands: PendingVoiceCommand[];
   previewActions: ParsedVoiceAction[];
@@ -58,13 +57,10 @@ interface VoiceCommandLoggerProps {
   onQueueCommand: (transcript: string) => void;
   onRemoveQueuedCommand: (id: string) => void;
   onApplyActions: (actions: ParsedVoiceAction[]) => void;
-  onUpdateGeminiConfig: (patch: Partial<GeminiConfig>) => void;
 }
 
 export const VoiceCommandLogger: React.FC<VoiceCommandLoggerProps> = ({
   chapters,
-  geminiConfig,
-  isOnline,
   language,
   pendingCommands,
   previewActions,
@@ -72,9 +68,16 @@ export const VoiceCommandLogger: React.FC<VoiceCommandLoggerProps> = ({
   onQueueCommand,
   onRemoveQueuedCommand,
   onApplyActions,
-  onUpdateGeminiConfig,
 }) => {
   const t = TEXT[language];
+  const {
+    geminiApiKey,
+    geminiConfig,
+    isOnline,
+    updateGeminiConfig,
+    retryPendingCommands,
+  } = useGemini();
+
   const [inputText, setInputText] = useState('');
   const [speechLang, setSpeechLang] = useState<'bn-BD' | 'en-US'>(
     language === 'bn' ? 'bn-BD' : 'en-US'
@@ -88,22 +91,33 @@ export const VoiceCommandLogger: React.FC<VoiceCommandLoggerProps> = ({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
 
-  const hasApiKey = Boolean(geminiConfig.apiKey.trim());
+  const trimmedKey = geminiApiKey.trim();
+  const hasApiKey = Boolean(trimmedKey);
+  const activeConfig = { ...geminiConfig, apiKey: trimmedKey };
 
   const processTranscriptNow = async (transcript: string) => {
     const clean = transcript.trim();
     if (!clean) return;
 
-    if (!isOnline || !hasApiKey) {
+    if (!hasApiKey) {
       onQueueCommand(clean);
       setInputText('');
       setNotice({
         type: 'info',
-        text: !hasApiKey && isOnline
-          ? language === 'bn'
+        text:
+          language === 'bn'
             ? 'কমান্ড কিউ-তে সেভ হয়েছে। Progress ট্যাবে ফ্রি Gemini API Key যোগ করলে এটি প্রসেস হবে।'
-            : 'Saved to queue. Add your free Gemini API key in Progress & Settings to parse it.'
-          : t.ai.queuedNotice,
+            : 'Saved to queue. Add your free Gemini API key in Progress & Settings to parse it.',
+      });
+      return;
+    }
+
+    if (!isOnline) {
+      onQueueCommand(clean);
+      setInputText('');
+      setNotice({
+        type: 'info',
+        text: t.ai.queuedNotice,
       });
       return;
     }
@@ -112,11 +126,11 @@ export const VoiceCommandLogger: React.FC<VoiceCommandLoggerProps> = ({
     setNotice(null);
     try {
       const res = await parseVoiceCommandWithGemini({
-        config: geminiConfig,
+        config: activeConfig,
         transcript: clean,
         chapters,
         todayStr: getTodayDateStr(),
-        onConfigUpdate: onUpdateGeminiConfig,
+        onConfigUpdate: updateGeminiConfig,
       });
 
       if (res.actions.length === 0) {
@@ -126,7 +140,8 @@ export const VoiceCommandLogger: React.FC<VoiceCommandLoggerProps> = ({
         setInputText('');
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to parse command';
+      // Never mask real errors when geminiApiKey is non-empty
+      const msg = err instanceof Error ? err.message : String(err);
       setNotice({ type: 'err', text: msg });
     } finally {
       setIsProcessing(false);
@@ -184,10 +199,13 @@ export const VoiceCommandLogger: React.FC<VoiceCommandLoggerProps> = ({
     if (!isOnline || !hasApiKey) {
       setNotice({
         type: 'info',
-        text:
-          language === 'bn'
-            ? 'এই ব্রাউজারে অফলাইন ভয়েস রেকগনিশন সমর্থিত নয়—নিচের বক্সে বাংলায় লিখে কিউ-তে সেভ করুন।'
-            : 'Browser SpeechRecognition unavailable offline — type your command below to queue it.',
+        text: !hasApiKey
+          ? language === 'bn'
+            ? 'এই ব্রাউজারে ভয়েস রেকগনিশন নেই এবং API Key যুক্ত নয়—নিচের বক্সে লিখে কিউ-তে সেভ করুন।'
+            : 'Browser SpeechRecognition unavailable and no API key configured — type your command below to queue it.'
+          : language === 'bn'
+          ? 'অফলাইন মোডে অডিও আপলোড করা যাবে না—নিচের বক্সে লিখে কিউ-তে সেভ করুন।'
+          : 'Cannot upload audio while offline — type your command below to queue it.',
       });
       return;
     }
@@ -218,15 +236,16 @@ export const VoiceCommandLogger: React.FC<VoiceCommandLoggerProps> = ({
         if (blob.size === 0) return;
 
         setIsProcessing(true);
+        setNotice(null);
         try {
           const base64 = await blobToBase64(blob);
           const res = await transcribeAndParseAudioWithGemini({
-            config: geminiConfig,
+            config: activeConfig,
             audioBase64: base64,
             mimeType: blob.type || 'audio/webm',
             chapters,
             todayStr: getTodayDateStr(),
-            onConfigUpdate: onUpdateGeminiConfig,
+            onConfigUpdate: updateGeminiConfig,
           });
           if (res.transcript) setInputText(res.transcript);
           if (res.actions.length === 0) {
@@ -237,7 +256,7 @@ export const VoiceCommandLogger: React.FC<VoiceCommandLoggerProps> = ({
         } catch (err) {
           setNotice({
             type: 'err',
-            text: err instanceof Error ? err.message : 'Audio parsing failed',
+            text: err instanceof Error ? err.message : String(err),
           });
         } finally {
           setIsProcessing(false);
@@ -350,22 +369,38 @@ export const VoiceCommandLogger: React.FC<VoiceCommandLoggerProps> = ({
       {/* Offline Pending Queue */}
       {pendingCommands.length > 0 && (
         <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/60 dark:bg-amber-950/30 p-3 space-y-2">
-          <p className="text-xs font-semibold text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
-            <Clock className="w-3.5 h-3.5" />
-            <span>
-              {t.ai.offlineQueueLabel} ({toLocalizedDigits(pendingCommands.length, language)})
-            </span>
-          </p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {t.ai.offlineQueueLabel} ({toLocalizedDigits(pendingCommands.length, language)})
+              </span>
+            </p>
+            {isOnline && hasApiKey && (
+              <button
+                type="button"
+                onClick={retryPendingCommands}
+                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-medium inline-flex items-center gap-1 shrink-0"
+              >
+                <RotateCw className="w-3 h-3" />
+                <span>{language === 'bn' ? 'এখনই প্রসেস করুন' : 'Process Now'}</span>
+              </button>
+            )}
+          </div>
           <ul className="space-y-1.5">
             {pendingCommands.map((cmd) => (
               <li
                 key={cmd.id}
-                className="flex items-center justify-between gap-2 text-xs text-slate-700 dark:text-slate-200 bg-white/80 dark:bg-slate-900/80 px-3 py-1.5 rounded-lg"
+                className="flex items-start justify-between gap-2 text-xs text-slate-700 dark:text-slate-200 bg-white/80 dark:bg-slate-900/80 px-3 py-1.5 rounded-lg"
               >
-                <span className="truncate">
-                  {cmd.transcript}
-                  {cmd.error ? ` (${cmd.error})` : ''}
-                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate font-medium">{cmd.transcript}</p>
+                  {cmd.error && (
+                    <p className="mt-0.5 text-[11px] text-rose-600 dark:text-rose-400 break-words">
+                      {cmd.error}
+                    </p>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={() => onRemoveQueuedCommand(cmd.id)}

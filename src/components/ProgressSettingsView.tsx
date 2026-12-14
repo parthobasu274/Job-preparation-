@@ -12,7 +12,6 @@ import {
 import {
   AppDatabase,
   FocusMode,
-  GeminiConfig,
   Language,
   SubjectId,
   ThemeMode,
@@ -31,8 +30,6 @@ import { PWAInstallState } from '../hooks/usePWAInstall';
 interface ProgressSettingsViewProps {
   database: AppDatabase;
   pwaInstall: PWAInstallState;
-  isOnline: boolean;
-  onUpdateGeminiConfig: (patch: Partial<GeminiConfig>) => void;
   onChangeLanguage: (lang: Language) => void;
   onChangeTheme: (theme: ThemeMode) => void;
   onChangeFocusMode: (mode: FocusMode) => void;
@@ -46,8 +43,6 @@ const SUBJECT_LIST: SubjectId[] = ['bangla', 'english', 'math', 'gk'];
 export const ProgressSettingsView: React.FC<ProgressSettingsViewProps> = ({
   database,
   pwaInstall,
-  isOnline,
-  onUpdateGeminiConfig,
   onChangeLanguage,
   onChangeTheme,
   onChangeFocusMode,
@@ -358,12 +353,7 @@ export const ProgressSettingsView: React.FC<ProgressSettingsViewProps> = ({
       <PWAInstallSection language={language} pwaInstall={pwaInstall} />
 
       {/* Optional Gemini Free API Settings */}
-      <GeminiSettingsCard
-        geminiConfig={database.geminiConfig}
-        isOnline={isOnline}
-        language={language}
-        onUpdateGeminiConfig={onUpdateGeminiConfig}
-      />
+      <GeminiSettingsCard language={language} />
 
       {/* Preferences & Offline JSON Backup */}
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-5">

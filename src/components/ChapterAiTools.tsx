@@ -1,33 +1,31 @@
 import React, { useRef, useState } from 'react';
 import { Camera, Check, Lightbulb, Loader2, Save } from 'lucide-react';
-import { GeminiConfig, Language, SyllabusChapter } from '../types';
+import { Language, SyllabusChapter } from '../types';
 import { TEXT } from '../i18n/translations';
 import {
   extractNoteFromImage,
   generateMemoryHook,
 } from '../services/geminiService';
 import { compressImageFile } from '../utils/imageCompress';
+import { useGemini } from '../context/GeminiContext';
 
 interface ChapterAiToolsProps {
   chapter: SyllabusChapter;
-  geminiConfig: GeminiConfig;
-  isOnline: boolean;
   language: Language;
   onAppendToNotes: (chapterId: string, appendedText: string) => void;
-  onUpdateGeminiConfig: (patch: Partial<GeminiConfig>) => void;
 }
 
 export const ChapterAiTools: React.FC<ChapterAiToolsProps> = ({
   chapter,
-  geminiConfig,
-  isOnline,
   language,
   onAppendToNotes,
-  onUpdateGeminiConfig,
 }) => {
   const t = TEXT[language];
-  const hasApiKey = Boolean(geminiConfig.apiKey.trim());
+  const { geminiApiKey, geminiConfig, isOnline, updateGeminiConfig } = useGemini();
+  const trimmedKey = geminiApiKey.trim();
+  const hasApiKey = Boolean(trimmedKey);
   const canUseAi = isOnline && hasApiKey;
+  const activeConfig = { ...geminiConfig, apiKey: trimmedKey };
 
   const [hookOpen, setHookOpen] = useState(false);
   const [confusingTerms, setConfusingTerms] = useState('');
@@ -50,15 +48,15 @@ export const ChapterAiTools: React.FC<ChapterAiToolsProps> = ({
     setHookSaved(false);
     try {
       const res = await generateMemoryHook({
-        config: geminiConfig,
+        config: activeConfig,
         chapterTitle: chapter.title,
         confusingTerms,
         language,
-        onConfigUpdate: onUpdateGeminiConfig,
+        onConfigUpdate: updateGeminiConfig,
       });
       setGeneratedHook(res.hookText);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to generate memory hook');
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setHookLoading(false);
     }
@@ -82,12 +80,12 @@ export const ChapterAiTools: React.FC<ChapterAiToolsProps> = ({
     try {
       const compressed = await compressImageFile(file);
       const res = await extractNoteFromImage({
-        config: geminiConfig,
+        config: activeConfig,
         chapterTitle: chapter.title,
         imageBase64: compressed.base64,
         mimeType: compressed.mimeType,
         language,
-        onConfigUpdate: onUpdateGeminiConfig,
+        onConfigUpdate: updateGeminiConfig,
       });
       if (res.noteText.trim()) {
         onAppendToNotes(chapter.id, res.noteText.trim());
@@ -95,7 +93,7 @@ export const ChapterAiTools: React.FC<ChapterAiToolsProps> = ({
         setTimeout(() => setPhotoSavedMsg(false), 3500);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to extract note from image');
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setPhotoLoading(false);
     }

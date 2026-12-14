@@ -8,7 +8,6 @@ import {
 } from 'lucide-react';
 import {
   FocusMode,
-  GeminiConfig,
   Language,
   SyllabusChapter,
 } from '../types';
@@ -20,30 +19,27 @@ import {
 import { generateRevisionPriorityNudge } from '../services/geminiService';
 import { downloadCalendarIcsReminder } from '../utils/icsExport';
 import { getTodayDateStr } from '../utils/dateUtils';
+import { useGemini } from '../context/GeminiContext';
 
 interface SmartRevisionAlertProps {
   chapters: SyllabusChapter[];
   focusMode: FocusMode;
-  geminiConfig: GeminiConfig;
-  isOnline: boolean;
   language: Language;
   onIncrementRevision: (chapterId: string) => void;
-  onUpdateGeminiConfig: (patch: Partial<GeminiConfig>) => void;
 }
 
 export const SmartRevisionAlert: React.FC<SmartRevisionAlertProps> = ({
   chapters,
   focusMode,
-  geminiConfig,
-  isOnline,
   language,
   onIncrementRevision,
-  onUpdateGeminiConfig,
 }) => {
   const t = TEXT[language];
+  const { geminiApiKey, geminiConfig, isOnline, updateGeminiConfig } = useGemini();
   const todayStr = getTodayDateStr();
   const [dismissed, setDismissed] = useState(false);
   const [aiNudge, setAiNudge] = useState<string>('');
+  const [nudgeError, setNudgeError] = useState<string>('');
   const lastNudgeSigRef = useRef<string>('');
 
   const alerts = useMemo(
@@ -51,15 +47,16 @@ export const SmartRevisionAlert: React.FC<SmartRevisionAlertProps> = ({
     [chapters, focusMode, todayStr]
   );
 
-  const hasApiKey = Boolean(geminiConfig.apiKey.trim());
+  const trimmedKey = geminiApiKey.trim();
+  const hasApiKey = Boolean(trimmedKey);
 
   const alertSignature = useMemo(
     () =>
-      `${todayStr}|${language}|${alerts
+      `${todayStr}|${language}|${trimmedKey.slice(-6)}|${alerts
         .slice(0, 6)
         .map((a) => `${a.chapter.id}:${a.chapter.currentRevisions}`)
         .join(',')}`,
-    [todayStr, language, alerts]
+    [todayStr, language, trimmedKey, alerts]
   );
 
   useEffect(() => {
@@ -70,19 +67,24 @@ export const SmartRevisionAlert: React.FC<SmartRevisionAlertProps> = ({
     lastNudgeSigRef.current = alertSignature;
 
     let cancelled = false;
+    setNudgeError('');
     generateRevisionPriorityNudge({
-      config: geminiConfig,
+      config: { ...geminiConfig, apiKey: trimmedKey },
       alerts,
       language,
-      onConfigUpdate: onUpdateGeminiConfig,
+      onConfigUpdate: updateGeminiConfig,
     })
       .then((res) => {
         if (!cancelled && res.nudge) {
           setAiNudge(res.nudge);
+          setNudgeError('');
         }
       })
-      .catch(() => {
-        // Keep silent; local rule-based alerts remain fully functional
+      .catch((err) => {
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setNudgeError(msg);
+        }
       });
 
     return () => {
@@ -91,12 +93,13 @@ export const SmartRevisionAlert: React.FC<SmartRevisionAlertProps> = ({
   }, [
     isOnline,
     hasApiKey,
+    trimmedKey,
     alerts,
     dismissed,
     alertSignature,
     geminiConfig,
     language,
-    onUpdateGeminiConfig,
+    updateGeminiConfig,
   ]);
 
   if (dismissed || alerts.length === 0) return null;
@@ -136,6 +139,12 @@ export const SmartRevisionAlert: React.FC<SmartRevisionAlertProps> = ({
             <strong className="font-semibold">{t.ai.aiNudgeLabel} </strong>
             {aiNudge}
           </span>
+        </p>
+      )}
+
+      {nudgeError && isOnline && hasApiKey && (
+        <p className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50/90 dark:bg-rose-950/50 rounded-xl px-3 py-2 border border-rose-200 dark:border-rose-900/60 break-words">
+          {nudgeError}
         </p>
       )}
 

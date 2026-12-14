@@ -1,7 +1,8 @@
 import React from 'react';
 import { CalendarDays, CheckCircle2, Layers, PieChart, Moon, Sun, WifiOff } from 'lucide-react';
-import { GeminiConfig, Language, NavTab, ThemeMode } from '../types';
+import { Language, NavTab, ThemeMode } from '../types';
 import { TEXT } from '../i18n/translations';
+import { useGemini } from '../context/GeminiContext';
 
 interface HeaderNavProps {
   activeTab: NavTab;
@@ -10,8 +11,6 @@ interface HeaderNavProps {
   onToggleLanguage: () => void;
   theme: ThemeMode;
   onToggleTheme: () => void;
-  isOnline: boolean;
-  geminiConfig: GeminiConfig;
 }
 
 export const HeaderNav: React.FC<HeaderNavProps> = ({
@@ -21,11 +20,10 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
   onToggleLanguage,
   theme,
   onToggleTheme,
-  isOnline,
-  geminiConfig,
 }) => {
   const t = TEXT[language];
-  const hasApiKey = Boolean(geminiConfig.apiKey.trim());
+  const { geminiApiKey, geminiConfig, isOnline } = useGemini();
+  const hasApiKey = Boolean(geminiApiKey.trim());
   const activeModel =
     geminiConfig.activeModelId || geminiConfig.cachedModels[0]?.id || '';
 

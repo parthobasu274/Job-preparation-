@@ -6,7 +6,7 @@ import {
   SyllabusChapter,
   VoiceActionType,
 } from '../types';
-import { OverdueChapterAlert } from '../utils/metrics';
+import { OverdueChapterAlert, ReminderGroups } from '../utils/metrics';
 
 const BASE_API = 'https://generativelanguage.googleapis.com/v1beta';
 
@@ -366,6 +366,7 @@ const VALID_VOICE_ACTIONS: VoiceActionType[] = [
   'complete_chapter',
   'increment_revision',
   'append_note',
+  'flag_weak_or_forgotten',
   'flag_forgotten_or_hard',
   'schedule_calendar_date',
 ];
@@ -393,6 +394,8 @@ function sanitizeParsedActions(
       typeof obj.noteText === 'string' ? obj.noteText.trim().slice(0, 500) : undefined;
     const rawDate = typeof obj.date === 'string' ? obj.date.trim() : '';
     const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : todayStr;
+    const isFlagType =
+      type === 'flag_weak_or_forgotten' || type === 'flag_forgotten_or_hard';
 
     result.push({
       id: `act-${Date.now()}-${i}`,
@@ -401,7 +404,7 @@ function sanitizeParsedActions(
       chapterTitle: matched.title,
       noteText: type === 'append_note' ? noteText : undefined,
       date: type === 'schedule_calendar_date' ? date : undefined,
-      isHard: type === 'flag_forgotten_or_hard' ? Boolean(obj.isHard ?? true) : undefined,
+      isHard: isFlagType ? Boolean(obj.isHard ?? true) : undefined,
       enabled: true,
     });
   }
@@ -430,7 +433,7 @@ Given the user's Bengali or English voice/text command and the catalog of syllab
 {
   "actions": [
     {
-      "type": "complete_chapter" | "increment_revision" | "append_note" | "flag_forgotten_or_hard" | "schedule_calendar_date",
+      "type": "complete_chapter" | "increment_revision" | "append_note" | "flag_weak_or_forgotten" | "schedule_calendar_date",
       "chapterId": "<exact id from catalog>",
       "noteText": "<concise note to append, only for append_note>",
       "date": "<YYYY-MM-DD, only for schedule_calendar_date, resolve relative dates like আগামীকাল / আগামী শুক্রবার / tomorrow using today=${todayStr}>",
@@ -439,7 +442,8 @@ Given the user's Bengali or English voice/text command and the catalog of syllab
   ]
 }
 Rules:
-- Match chapters accurately even if the user says a short Bangla/English name (e.g. "শতকরা" -> Percentage chapter, "কারক" -> কারক, "সংবিধান" -> সংবিধান).
+- Match chapters accurately even if the user says a short Bangla/English name (e.g. "শতকরা" -> Percentage chapter, "কারক" -> কারক, "সংবিধান" -> সংবিধান, "লাভ-ক্ষতি" -> Profit & Loss).
+- Whenever the user mentions weakness, forgetting, confusion, or difficulty (e.g. "দুর্বল লাগছে", "ভুলে যাচ্ছি", "মনে থাকছে না", "কঠিন", "weak", "hard", "forget"), emit BOTH "flag_weak_or_forgotten" (with "isHard": true) AND "append_note" (with a concise noteText summarizing the weak remark).
 - Emit one action object per requested operation (a single sentence can produce multiple actions).
 - Never invent chapterIds outside the catalog.`;
 
@@ -485,14 +489,15 @@ Return ONLY valid JSON:
   "transcript": "<exact transcribed text>",
   "actions": [
     {
-      "type": "complete_chapter" | "increment_revision" | "append_note" | "flag_forgotten_or_hard" | "schedule_calendar_date",
+      "type": "complete_chapter" | "increment_revision" | "append_note" | "flag_weak_or_forgotten" | "schedule_calendar_date",
       "chapterId": "<exact id from catalog>",
       "noteText": "<only for append_note>",
       "date": "<YYYY-MM-DD, only for schedule_calendar_date>",
       "isHard": true
     }
   ]
-}`;
+}
+Rule: If the user mentions weakness, forgetting, or difficulty (দুর্বল, ভুলে যাচ্ছি, মনে থাকছে না, কঠিন, weak, hard, forget), emit BOTH "flag_weak_or_forgotten" (isHard: true) AND "append_note" with the concise remark.`;
 
   const res = await callGeminiWithFallback({
     config,
@@ -593,3 +598,170 @@ Write 2 to 5 concise bullet lines in ${language === 'bn' ? 'clear Bengali (prese
 
   return { noteText: res.text.trim(), modelUsed: res.modelUsed };
 }
+
+export async function generateRemindersPriorityPlan(params: {
+  config: GeminiConfig;
+  groups: ReminderGroups;
+  language: Language;
+  onConfigUpdate?: (patch: Partial<GeminiConfig>) => void;
+}): Promise<{ recommendation: string; modelUsed: string }> {
+  const { config, groups, language, onConfigUpdate } = params;
+
+  const payload = {
+    weakTopics: groups.weakTopics.slice(0, 6).map((w) => ({
+      title: w.chapter.title,
+      track: w.chapter.track,
+      stars: w.chapter.stars,
+      reason: w.reasonSnippet || w.source,
+    })),
+    overdueRevisions: groups.overdueRevisions.slice(0, 6).map((o) => ({
+      title: o.chapter.title,
+      track: o.chapter.track,
+      daysAgo: o.daysSinceLastStudy,
+      rev: `${o.chapter.currentRevisions}/${o.chapter.targetRevisions}`,
+    })),
+    dueToday: groups.dueToday.slice(0, 6).map((d) => ({
+      title: d.chapter.title,
+      track: d.chapter.track,
+      stars: d.chapter.stars,
+    })),
+  };
+
+  const targetLang = language === 'bn' ? 'Bengali (বাংলা)' : 'English';
+
+  const res = await callGeminiWithFallback({
+    config,
+    systemInstruction: `You are a calm, practical study coach for Bangladesh Bank (AD) and Grade 11-20 Govt Job preparation.
+Given the 3 reminder groups (weak/forgotten, 7+ days overdue revisions, and due today), write a concise 2–3 line priority recommendation in ${targetLang} telling the student what to tackle first, second, and why. Keep it actionable and under 55 words.`,
+    parts: [{ text: JSON.stringify(payload) }],
+    onConfigUpdate,
+  });
+
+  return { recommendation: res.text.trim(), modelUsed: res.modelUsed };
+}
+
+export interface DetectedWeakChapter {
+  chapterId: string;
+  chapterTitle: string;
+  reason: string;
+}
+
+export async function generateDailyWrapUpWithGemini(params: {
+  config: GeminiConfig;
+  completedChapters: SyllabusChapter[];
+  revisedChapters: SyllabusChapter[];
+  updatedNotesChapters: SyllabusChapter[];
+  roughSummary: string;
+  allChapters: SyllabusChapter[];
+  language: Language;
+  onConfigUpdate?: (patch: Partial<GeminiConfig>) => void;
+}): Promise<{
+  summaryText: string;
+  detectedWeakChapters: DetectedWeakChapter[];
+  modelUsed: string;
+}> {
+  const {
+    config,
+    completedChapters,
+    revisedChapters,
+    updatedNotesChapters,
+    roughSummary,
+    allChapters,
+    language,
+    onConfigUpdate,
+  } = params;
+
+  const targetLang = language === 'bn' ? 'Bengali (বাংলা)' : 'English';
+
+  const contextPayload = {
+    completedToday: completedChapters.map((c) => ({
+      id: c.id,
+      title: c.title,
+      track: c.track,
+      subject: c.subject,
+    })),
+    revisedToday: revisedChapters.map((c) => ({
+      id: c.id,
+      title: c.title,
+      track: c.track,
+      revisions: `${c.currentRevisions}/${c.targetRevisions}`,
+    })),
+    notesContext: updatedNotesChapters.slice(0, 10).map((c) => ({
+      id: c.id,
+      title: c.title,
+      track: c.track,
+      isWeak: Boolean(c.isHardOrForgotten),
+      notes: c.notes.slice(0, 220),
+    })),
+    userRoughNote: roughSummary.trim(),
+    syllabusCatalog: allChapters.map((c) => ({
+      id: c.id,
+      title: c.title,
+      track: c.track,
+      subject: c.subject,
+    })),
+  };
+
+  const systemInstruction = `You are a calm daily study wrap-up assistant for Bangladesh Bank (AD) and Grade 11-20 Govt Job preparation.
+Return ONLY valid JSON:
+{
+  "summaryText": "<3 to 4 crisp lines in ${targetLang}>",
+  "detectedWeakChapters": [
+    { "chapterId": "<exact id from syllabusCatalog>", "reason": "<short 3-8 word reason>" }
+  ]
+}
+Requirements for summaryText (3-4 lines, clean plain text without markdown asterisks):
+1. Summarize today's progress across Bank (AD) & Grade 11-20 tracks (polishing any rough notes typed by the user).
+2. Mention any weak, hard, or forgotten topics identified from notes or rough text today.
+3. End with ONE concrete, high-priority topic recommendation from syllabusCatalog to start tomorrow morning.
+Requirements for detectedWeakChapters:
+- Include only chapters where the user's rough note or chapter notes indicate weakness, forgetting, or confusion (e.g. দুর্বল, ভুলে যাচ্ছি, কঠিন, মনে থাকছে না, weak, forget, hard).
+- Only use exact chapterId values from syllabusCatalog.`;
+
+  const res = await callGeminiWithFallback({
+    config,
+    systemInstruction,
+    responseMimeType: 'application/json',
+    parts: [{ text: JSON.stringify(contextPayload) }],
+    onConfigUpdate,
+  });
+
+  const parsed = safeParseJson<{
+    summaryText?: unknown;
+    detectedWeakChapters?: unknown;
+  }>(res.text);
+
+  const chapterMap = new Map(allChapters.map((c) => [c.id, c]));
+  const weakList: DetectedWeakChapter[] = [];
+  const seenWeak = new Set<string>();
+
+  if (Array.isArray(parsed.detectedWeakChapters)) {
+    for (const item of parsed.detectedWeakChapters) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const cid = typeof obj.chapterId === 'string' ? obj.chapterId : '';
+      const matched = chapterMap.get(cid);
+      if (!matched || seenWeak.has(cid)) continue;
+      seenWeak.add(cid);
+      const reason =
+        typeof obj.reason === 'string' && obj.reason.trim()
+          ? obj.reason.trim().slice(0, 120)
+          : language === 'bn'
+          ? 'দুর্বল বা ভুলে যাওয়া টপিক'
+          : 'Weak / forgotten topic';
+      weakList.push({
+        chapterId: matched.id,
+        chapterTitle: matched.title,
+        reason,
+      });
+    }
+  }
+
+  return {
+    summaryText:
+      typeof parsed.summaryText === 'string' ? parsed.summaryText.trim() : '',
+    detectedWeakChapters: weakList,
+    modelUsed: res.modelUsed,
+  };
+}
+

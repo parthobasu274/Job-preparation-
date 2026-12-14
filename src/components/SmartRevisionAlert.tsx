@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CalendarPlus,
+  Check,
+  Plus,
   RotateCw,
   Sparkles,
   X,
@@ -23,20 +25,25 @@ import { useGemini } from '../context/GeminiContext';
 
 interface SmartRevisionAlertProps {
   chapters: SyllabusChapter[];
+  todayChapterIds: string[];
   focusMode: FocusMode;
   language: Language;
   onIncrementRevision: (chapterId: string) => void;
+  onAddToToday: (chapterId: string) => void;
 }
 
 export const SmartRevisionAlert: React.FC<SmartRevisionAlertProps> = ({
   chapters,
+  todayChapterIds,
   focusMode,
   language,
   onIncrementRevision,
+  onAddToToday,
 }) => {
   const t = TEXT[language];
   const { geminiApiKey, geminiConfig, isOnline, updateGeminiConfig } = useGemini();
   const todayStr = getTodayDateStr();
+  const todaySet = useMemo(() => new Set(todayChapterIds), [todayChapterIds]);
   const [dismissed, setDismissed] = useState(false);
   const [aiNudge, setAiNudge] = useState<string>('');
   const [nudgeError, setNudgeError] = useState<string>('');
@@ -179,6 +186,22 @@ export const SmartRevisionAlert: React.FC<SmartRevisionAlertProps> = ({
                 <RotateCw className="w-3 h-3" />
                 <span>{t.today.revPlusOne}</span>
               </button>
+
+              {todaySet.has(chapter.id) ? (
+                <span className="min-h-[34px] px-2.5 py-1 rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/80 dark:bg-emerald-950/30 text-xs font-medium text-emerald-700 dark:text-emerald-300 inline-flex items-center gap-1 whitespace-nowrap">
+                  <Check className="w-3 h-3" />
+                  <span>{t.today.inTodayList}</span>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onAddToToday(chapter.id)}
+                  className="min-h-[34px] px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 text-xs font-medium text-indigo-700 dark:text-indigo-300 inline-flex items-center gap-1 whitespace-nowrap"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>{t.today.addToday}</span>
+                </button>
+              )}
 
               <button
                 type="button"

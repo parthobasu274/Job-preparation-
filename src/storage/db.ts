@@ -284,11 +284,13 @@ export function sanitizeDatabase(raw: unknown): AppDatabase | null {
       notes: safeString(c.notes, 10000),
       isCustom: Boolean(c.isCustom),
       isHardOrForgotten: Boolean(c.isHardOrForgotten),
+      weakAlertResolved: Boolean(c.weakAlertResolved),
       order: typeof c.order === 'number' ? c.order : i + 1,
       lastStudiedAt:
         typeof c.lastStudiedAt === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(c.lastStudiedAt)
           ? c.lastStudiedAt
           : undefined,
+      lastRevisedAt: safeString(c.lastRevisedAt, 60) || undefined,
     });
   }
 

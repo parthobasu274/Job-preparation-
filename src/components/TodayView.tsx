@@ -1,13 +1,17 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Calendar,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Plus,
   RotateCw,
+  Save,
+  Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   DailyLog,
@@ -19,7 +23,11 @@ import {
 } from '../types';
 import { TEXT, toLocalizedDigits } from '../i18n/translations';
 import { formatReadableDate, formatShortDate, getTodayDateStr } from '../utils/dateUtils';
-import { chapterMatchesFocus } from '../utils/metrics';
+import { chapterMatchesFocus, hasHardKeywords } from '../utils/metrics';
+import {
+  DetectedWeakChapter,
+  generateDailyWrapUpWithGemini,
+} from '../services/geminiService';
 import { FocusModeBar } from './FocusModeBar';
 import { ChapterPickerModal } from './ChapterPickerModal';
 import { SmartRevisionAlert } from './SmartRevisionAlert';
@@ -43,7 +51,8 @@ interface TodayViewProps {
   onToggleTodayComplete: (chapterId: string) => void;
   onIncrementRevision: (chapterId: string) => void;
   onUpdateChapterNotes: (chapterId: string, notes: string) => void;
-  onUpdateDayNote: (dateStr: string, note: string) => void;
+  onUpdateDayNote: (dateStr: string, note: string) => Promise<void> | void;
+  onFlagWeakChapters: (items: Array<{ chapterId: string; reason?: string }>) => void;
 }
 
 export const TodayView: React.FC<TodayViewProps> = ({
@@ -64,10 +73,12 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onIncrementRevision,
   onUpdateChapterNotes,
   onUpdateDayNote,
+  onFlagWeakChapters,
 }) => {
   const t = TEXT[language];
-  const { geminiApiKey, geminiConfig, isOnline } = useGemini();
-  const hasApiKey = Boolean(geminiApiKey.trim());
+  const { geminiApiKey, geminiConfig, isOnline, updateGeminiConfig } = useGemini();
+  const trimmedKey = geminiApiKey.trim();
+  const hasApiKey = Boolean(trimmedKey);
   const activeModel =
     geminiConfig.activeModelId || geminiConfig.cachedModels[0]?.id || '';
   const todayStr = getTodayDateStr();
@@ -83,11 +94,115 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [upcomingExpanded, setUpcomingExpanded] = useState(false);
 
+  const [summaryDraft, setSummaryDraft] = useState(todayLog.note);
+  const [savingSummary, setSavingSummary] = useState(false);
+  const [summarySavedToast, setSummarySavedToast] = useState(false);
+  const [wrapUpLoading, setWrapUpLoading] = useState(false);
+  const [wrapUpError, setWrapUpError] = useState('');
+  const [detectedWeakList, setDetectedWeakList] = useState<
+    Array<DetectedWeakChapter & { selected: boolean }>
+  >([]);
+  const [flaggedToast, setFlaggedToast] = useState(false);
+  const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setSummaryDraft(todayLog.note);
+  }, [todayStr, todayLog.note]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleSaveSummary = async () => {
+    setSavingSummary(true);
+    try {
+      await onUpdateDayNote(todayStr, summaryDraft);
+      setSummarySavedToast(true);
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      toastTimerRef.current = window.setTimeout(() => {
+        setSummarySavedToast(false);
+      }, 3000);
+    } finally {
+      setSavingSummary(false);
+    }
+  };
+
   const chapterMap = useMemo(() => {
     const map = new Map<string, SyllabusChapter>();
     for (const c of chapters) map.set(c.id, c);
     return map;
   }, [chapters]);
+
+  const handleAiWrapUp = async () => {
+    if (!isOnline || !hasApiKey || wrapUpLoading) return;
+    setWrapUpLoading(true);
+    setWrapUpError('');
+    setFlaggedToast(false);
+
+    try {
+      const completedChapters = todayLog.completedChapterIds
+        .map((id) => chapterMap.get(id))
+        .filter((c): c is SyllabusChapter => Boolean(c));
+
+      const revisedIds = Array.from(
+        new Set(todayLog.revisedEvents.map((ev) => ev.chapterId))
+      );
+      const revisedChapters = revisedIds
+        .map((id) => chapterMap.get(id))
+        .filter((c): c is SyllabusChapter => Boolean(c));
+
+      const todayRelatedIds = new Set<string>([
+        ...todayLog.plannedChapterIds,
+        ...todayLog.completedChapterIds,
+        ...revisedIds,
+      ]);
+
+      const updatedNotesChapters = chapters.filter(
+        (c) =>
+          (todayRelatedIds.has(c.id) ||
+            c.lastStudiedAt === todayStr ||
+            c.isHardOrForgotten ||
+            hasHardKeywords(c.notes)) &&
+          (c.notes.trim().length > 0 || c.isHardOrForgotten)
+      );
+
+      const focusChapters = chapters.filter((c) => chapterMatchesFocus(c, focusMode));
+
+      const res = await generateDailyWrapUpWithGemini({
+        config: { ...geminiConfig, apiKey: trimmedKey },
+        completedChapters,
+        revisedChapters,
+        updatedNotesChapters,
+        roughSummary: summaryDraft,
+        allChapters: focusChapters.length > 0 ? focusChapters : chapters,
+        language,
+        onConfigUpdate: updateGeminiConfig,
+      });
+
+      if (res.summaryText) {
+        setSummaryDraft(res.summaryText);
+        setSummarySavedToast(false);
+      }
+
+      if (res.detectedWeakChapters.length > 0) {
+        setDetectedWeakList(
+          res.detectedWeakChapters.map((item) => ({ ...item, selected: true }))
+        );
+      } else {
+        setDetectedWeakList([]);
+      }
+    } catch (err) {
+      setWrapUpError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setWrapUpLoading(false);
+    }
+  };
 
   const todayQueue = useMemo(() => {
     const ids = Array.from(
@@ -156,9 +271,11 @@ export const TodayView: React.FC<TodayViewProps> = ({
 
       <SmartRevisionAlert
         chapters={chapters}
+        todayChapterIds={todayQueue.map((c) => c.id)}
         focusMode={focusMode}
         language={language}
         onIncrementRevision={onIncrementRevision}
+        onAddToToday={(chId) => onAddChapterToDate(todayStr, chId)}
       />
 
       {/* Today Header & Progress Card */}
@@ -454,9 +571,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
             )}
           </section>
 
-          {/* Quick Daily Note */}
-          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5">
-            <div className="flex items-center justify-between mb-2.5">
+          {/* Today's Study Summary (synced with Calendar dailyLogs[todayStr].note) */}
+          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 {t.today.dailyNoteTitle}
               </h2>
@@ -466,11 +583,137 @@ export const TodayView: React.FC<TodayViewProps> = ({
             </div>
             <textarea
               rows={4}
-              value={todayLog.note}
-              onChange={(e) => onUpdateDayNote(todayStr, e.target.value)}
+              value={summaryDraft}
+              onChange={(e) => {
+                setSummaryDraft(e.target.value);
+                if (summarySavedToast) setSummarySavedToast(false);
+              }}
               placeholder={t.today.dailyNotePlaceholder}
               className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 leading-relaxed"
             />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingSummary}
+                  onClick={handleSaveSummary}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{t.today.saveSummaryBtn}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!isOnline || !hasApiKey || wrapUpLoading}
+                  onClick={() => void handleAiWrapUp()}
+                  title={
+                    !isOnline
+                      ? t.ai.statusOffline
+                      : !hasApiKey
+                      ? t.ai.apiKeyLabel
+                      : t.ai.wrapUpBtn
+                  }
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/80 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 disabled:opacity-50 disabled:cursor-not-allowed text-indigo-700 dark:text-indigo-300 text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                >
+                  <Sparkles className={`w-3.5 h-3.5 ${wrapUpLoading ? 'animate-pulse' : ''}`} />
+                  <span>{wrapUpLoading ? t.ai.wrappingUp : t.ai.wrapUpBtn}</span>
+                </button>
+              </div>
+
+              {summarySavedToast && (
+                <span
+                  role="status"
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs font-semibold text-emerald-700 dark:text-emerald-300"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t.today.summarySaved}</span>
+                </span>
+              )}
+            </div>
+
+            {wrapUpError && (
+              <p className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 rounded-xl px-3 py-2 break-words">
+                {wrapUpError}
+              </p>
+            )}
+
+            {detectedWeakList.length > 0 && (
+              <div className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 p-3.5 space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                    {t.ai.wrapUpWeakTitle}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setDetectedWeakList([])}
+                    aria-label={t.ai.discardBtn}
+                    className="p-0.5 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/40 rounded"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <ul className="space-y-1.5">
+                  {detectedWeakList.map((item) => (
+                    <li key={item.chapterId}>
+                      <label className="flex items-start gap-2 text-xs bg-white/85 dark:bg-slate-900/85 p-2 rounded-lg border border-amber-200/70 dark:border-amber-900/50 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={item.selected}
+                          onChange={() =>
+                            setDetectedWeakList((prev) =>
+                              prev.map((x) =>
+                                x.chapterId === item.chapterId
+                                  ? { ...x, selected: !x.selected }
+                                  : x
+                              )
+                            )
+                          }
+                          className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="font-semibold text-slate-900 dark:text-slate-100">
+                            {item.chapterTitle}
+                          </p>
+                          <p className="text-slate-600 dark:text-slate-400">
+                            {item.reason}
+                          </p>
+                        </div>
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={detectedWeakList.every((x) => !x.selected)}
+                    onClick={() => {
+                      const chosen = detectedWeakList
+                        .filter((x) => x.selected)
+                        .map((x) => ({ chapterId: x.chapterId, reason: x.reason }));
+                      if (chosen.length > 0) {
+                        onFlagWeakChapters(chosen);
+                        setDetectedWeakList([]);
+                        setFlaggedToast(true);
+                      }
+                    }}
+                    className="min-h-[34px] px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>{t.ai.flagForRemindersBtn}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {flaggedToast && (
+              <p className="text-xs font-medium text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>{t.ai.flaggedSuccess}</span>
+              </p>
+            )}
           </section>
         </div>
       </div>

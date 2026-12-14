@@ -26,7 +26,7 @@ import {
 } from '../types';
 import { TEXT, toLocalizedDigits } from '../i18n/translations';
 import { addDays, getTodayDateStr } from '../utils/dateUtils';
-import { chapterMatchesFocus } from '../utils/metrics';
+import { chapterMatchesFocus, hasHardKeywords, isChapterWeakOrForgotten } from '../utils/metrics';
 import { FocusModeBar } from './FocusModeBar';
 import { ExamPatternModal } from './ExamPatternModal';
 import { ChapterFormModal } from './ChapterFormModal';
@@ -174,6 +174,7 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
   const renderChapterCard = (ch: SyllabusChapter) => {
     const isExpanded = expandedChapterId === ch.id;
     const pickedDate = scheduleDates[ch.id] || defaultScheduleDate;
+    const isWeak = isChapterWeakOrForgotten(ch);
 
     return (
       <div
@@ -188,9 +189,16 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
         >
           <span className="mt-0.5">{getStatusIcon(ch.status)}</span>
           <div className="min-w-0 flex-1">
-            <p className="text-sm sm:text-[15px] font-medium text-slate-900 dark:text-slate-100 leading-snug">
-              {ch.title}
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-sm sm:text-[15px] font-medium text-slate-900 dark:text-slate-100 leading-snug">
+                {ch.title}
+              </p>
+              {isWeak && (
+                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/70 text-[11px] font-semibold text-rose-700 dark:text-rose-300 whitespace-nowrap">
+                  {t.syllabus.weakBadge}
+                </span>
+              )}
+            </div>
             {/* Clean unboxed inline metadata with · separators (Zero-Pill Discipline) */}
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5">
               <span>{t.tracks[ch.track]}</span>
@@ -337,7 +345,10 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
                 type="checkbox"
                 checked={Boolean(ch.isHardOrForgotten)}
                 onChange={(e) =>
-                  onUpdateChapter(ch.id, { isHardOrForgotten: e.target.checked })
+                  onUpdateChapter(ch.id, {
+                    isHardOrForgotten: e.target.checked,
+                    weakAlertResolved: !e.target.checked,
+                  })
                 }
                 className="h-4 w-4 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
               />
@@ -356,7 +367,10 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
                 const combined = existing
                   ? `${existing}\n\n${appendedText}`
                   : appendedText;
-                onUpdateChapter(chapterId, { notes: combined });
+                onUpdateChapter(chapterId, {
+                  notes: combined,
+                  ...(hasHardKeywords(combined) ? { weakAlertResolved: false } : {}),
+                });
               }}
             />
 
@@ -368,7 +382,13 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
               <textarea
                 rows={3}
                 value={ch.notes}
-                onChange={(e) => onUpdateChapter(ch.id, { notes: e.target.value })}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  onUpdateChapter(ch.id, {
+                    notes: val,
+                    ...(hasHardKeywords(val) ? { weakAlertResolved: false } : {}),
+                  });
+                }}
                 placeholder={t.syllabus.notesPlaceholder}
                 className="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />

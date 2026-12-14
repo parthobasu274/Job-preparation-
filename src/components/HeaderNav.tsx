@@ -1,7 +1,7 @@
 import React from 'react';
-import { CalendarDays, CheckCircle2, Layers, PieChart, Moon, Sun, WifiOff } from 'lucide-react';
+import { Bell, CalendarDays, CheckCircle2, Layers, PieChart, Moon, Sun, WifiOff } from 'lucide-react';
 import { Language, NavTab, ThemeMode } from '../types';
-import { TEXT } from '../i18n/translations';
+import { TEXT, toLocalizedDigits } from '../i18n/translations';
 import { useGemini } from '../context/GeminiContext';
 
 interface HeaderNavProps {
@@ -11,6 +11,7 @@ interface HeaderNavProps {
   onToggleLanguage: () => void;
   theme: ThemeMode;
   onToggleTheme: () => void;
+  reminderCount: number;
 }
 
 export const HeaderNav: React.FC<HeaderNavProps> = ({
@@ -20,6 +21,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
   onToggleLanguage,
   theme,
   onToggleTheme,
+  reminderCount,
 }) => {
   const t = TEXT[language];
   const { geminiApiKey, geminiConfig, isOnline } = useGemini();
@@ -27,10 +29,21 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
   const activeModel =
     geminiConfig.activeModelId || geminiConfig.cachedModels[0]?.id || '';
 
-  const navItems: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
+  const navItems: Array<{
+    id: NavTab;
+    label: string;
+    icon: React.ReactNode;
+    badge?: number;
+  }> = [
     { id: 'today', label: t.nav.today, icon: <CheckCircle2 className="w-5 h-5" /> },
     { id: 'syllabus', label: t.nav.syllabus, icon: <Layers className="w-5 h-5" /> },
     { id: 'calendar', label: t.nav.calendar, icon: <CalendarDays className="w-5 h-5" /> },
+    {
+      id: 'reminders',
+      label: t.nav.reminders,
+      icon: <Bell className="w-5 h-5" />,
+      badge: reminderCount,
+    },
     { id: 'progress', label: t.nav.progress, icon: <PieChart className="w-5 h-5" /> },
   ];
 
@@ -60,13 +73,18 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                   key={item.id}
                   type="button"
                   onClick={() => onTabChange(item.id)}
-                  className={`relative py-2 px-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 rounded-md ${
+                  className={`relative py-2 px-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 rounded-md ${
                     isActive
                       ? 'text-indigo-600 dark:text-indigo-400 font-semibold'
                       : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
-                  {item.label}
+                  <span>{item.label}</span>
+                  {typeof item.badge === 'number' && item.badge > 0 && (
+                    <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-200 text-[10px] font-bold tabular-nums">
+                      {toLocalizedDigits(item.badge > 99 ? '99+' : item.badge, language)}
+                    </span>
+                  )}
                   {isActive && (
                     <span
                       aria-hidden="true"
@@ -131,7 +149,7 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-safe"
       >
-        <div className="grid grid-cols-4 h-16 items-center">
+        <div className="grid grid-cols-5 h-16 items-center">
           {navItems.map((item) => {
             const isActive = activeTab === item.id;
             return (
@@ -145,8 +163,17 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                 }`}
               >
-                {item.icon}
-                <span className="text-[11px] leading-none whitespace-nowrap">{item.label}</span>
+                <span className="relative inline-flex">
+                  {item.icon}
+                  {typeof item.badge === 'number' && item.badge > 0 && (
+                    <span className="absolute -top-1.5 -right-2.5 inline-flex items-center justify-center min-w-[16px] h-[16px] px-1 rounded-full bg-amber-500 text-white text-[9px] font-bold tabular-nums leading-none">
+                      {toLocalizedDigits(item.badge > 99 ? '99+' : item.badge, language)}
+                    </span>
+                  )}
+                </span>
+                <span className="text-[10px] sm:text-[11px] leading-none whitespace-nowrap">
+                  {item.label}
+                </span>
               </button>
             );
           })}

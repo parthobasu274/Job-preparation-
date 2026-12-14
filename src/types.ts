@@ -12,7 +12,7 @@ export type SubGroupId =
   | 'bangladesh_affairs'
   | 'international_affairs';
 
-export type NavTab = 'today' | 'syllabus' | 'calendar' | 'progress';
+export type NavTab = 'today' | 'syllabus' | 'calendar' | 'reminders' | 'progress';
 
 export interface SyllabusChapter {
   id: string;
@@ -31,8 +31,10 @@ export interface SyllabusChapter {
   notes: string;
   isCustom?: boolean;
   isHardOrForgotten?: boolean;
+  weakAlertResolved?: boolean;
   order: number;
   lastStudiedAt?: string; // YYYY-MM-DD
+  lastRevisedAt?: string; // ISO timestamp or YYYY-MM-DD
 }
 
 export interface RevisionEvent {
@@ -72,6 +74,7 @@ export type VoiceActionType =
   | 'complete_chapter'
   | 'increment_revision'
   | 'append_note'
+  | 'flag_weak_or_forgotten'
   | 'flag_forgotten_or_hard'
   | 'schedule_calendar_date';
 

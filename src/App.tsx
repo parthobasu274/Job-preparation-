@@ -23,10 +23,16 @@ import {
   writeMirroredGeminiKey,
 } from './storage/db';
 import { getTodayDateStr } from './utils/dateUtils';
+import {
+  detectReminderGroups,
+  findWeakSummarySnippetForChapter,
+  hasHardKeywords,
+} from './utils/metrics';
 import { HeaderNav } from './components/HeaderNav';
 import { TodayView } from './components/TodayView';
 import { SyllabusView } from './components/SyllabusView';
 import { CalendarView } from './components/CalendarView';
+import { RemindersView } from './components/RemindersView';
 import { ProgressSettingsView } from './components/ProgressSettingsView';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
@@ -237,6 +243,7 @@ export default function App() {
                     ...ch,
                     currentRevisions: ch.currentRevisions + 1,
                     lastStudiedAt: todayStr,
+                    lastRevisedAt: nowIso,
                   }
                 : ch
             );
@@ -251,17 +258,30 @@ export default function App() {
           } else if (act.type === 'append_note') {
             const textToAppend = (act.noteText || '').trim();
             if (textToAppend) {
+              const hasWeak = hasHardKeywords(textToAppend);
               nextChapters = nextChapters.map((ch) => {
                 if (ch.id !== act.chapterId) return ch;
                 const existing = ch.notes.trim();
                 const combined = existing ? `${existing}\n${textToAppend}` : textToAppend;
-                return { ...ch, notes: combined.slice(0, 10000) };
+                return {
+                  ...ch,
+                  notes: combined.slice(0, 10000),
+                  ...(hasWeak ? { weakAlertResolved: false } : {}),
+                };
               });
             }
-          } else if (act.type === 'flag_forgotten_or_hard') {
+          } else if (
+            act.type === 'flag_weak_or_forgotten' ||
+            act.type === 'flag_forgotten_or_hard'
+          ) {
+            const flagged = Boolean(act.isHard ?? true);
             nextChapters = nextChapters.map((ch) =>
               ch.id === act.chapterId
-                ? { ...ch, isHardOrForgotten: Boolean(act.isHard ?? true) }
+                ? {
+                    ...ch,
+                    isHardOrForgotten: flagged,
+                    weakAlertResolved: !flagged,
+                  }
                 : ch
             );
           } else if (act.type === 'schedule_calendar_date') {
@@ -447,16 +467,28 @@ export default function App() {
   const handleUpdateChapter = (id: string, patch: Partial<SyllabusChapter>) => {
     const todayStr = getTodayDateStr();
     mutateDb((prev) => {
-      const nextChapters = prev.chapters.map((ch) =>
-        ch.id === id
-          ? {
-              ...ch,
-              ...patch,
-              lastStudiedAt:
-                patch.status === 'completed' ? todayStr : ch.lastStudiedAt,
-            }
-          : ch
-      );
+      const nextChapters = prev.chapters.map((ch) => {
+        if (ch.id !== id) return ch;
+        const resolvedPatch: Partial<SyllabusChapter> = { ...patch };
+        if (
+          patch.isHardOrForgotten !== undefined &&
+          patch.weakAlertResolved === undefined
+        ) {
+          resolvedPatch.weakAlertResolved = !patch.isHardOrForgotten;
+        } else if (
+          patch.notes !== undefined &&
+          hasHardKeywords(patch.notes) &&
+          patch.weakAlertResolved === undefined
+        ) {
+          resolvedPatch.weakAlertResolved = false;
+        }
+        return {
+          ...ch,
+          ...resolvedPatch,
+          lastStudiedAt:
+            patch.status === 'completed' ? todayStr : ch.lastStudiedAt,
+        };
+      });
 
       let nextLogs = prev.dailyLogs;
       if (patch.status === 'completed') {
@@ -486,6 +518,7 @@ export default function App() {
               ...ch,
               currentRevisions: ch.currentRevisions + 1,
               lastStudiedAt: todayStr,
+              lastRevisedAt: nowIso,
             }
           : ch
       );
@@ -502,6 +535,93 @@ export default function App() {
       };
       return { ...prev, chapters: nextChapters, dailyLogs: nextLogs };
     });
+  };
+
+  const handleResolveRevisionReminder = (chapterId: string) => {
+    const todayStr = getTodayDateStr();
+    const nowIso = new Date().toISOString();
+    mutateDb((prev) => {
+      const nextChapters = prev.chapters.map((ch) =>
+        ch.id === chapterId
+          ? {
+              ...ch,
+              currentRevisions: ch.currentRevisions + 1,
+              lastStudiedAt: todayStr,
+              lastRevisedAt: nowIso,
+              status: ch.status === 'needs_revision' ? ('completed' as const) : ch.status,
+              isHardOrForgotten: false,
+              weakAlertResolved: true,
+            }
+          : ch
+      );
+      const todayLog = getOrInitDayLog(prev.dailyLogs, todayStr);
+      const nextLogs = {
+        ...prev.dailyLogs,
+        [todayStr]: {
+          ...todayLog,
+          revisedEvents: [
+            ...todayLog.revisedEvents,
+            { chapterId, timestamp: nowIso },
+          ],
+        },
+      };
+      return { ...prev, chapters: nextChapters, dailyLogs: nextLogs };
+    });
+  };
+
+  const handleCompleteDueTodayReminder = (chapterId: string) => {
+    const todayStr = getTodayDateStr();
+    mutateDb((prev) => {
+      const log = getOrInitDayLog(prev.dailyLogs, todayStr);
+      const nextCompletedIds = log.completedChapterIds.includes(chapterId)
+        ? log.completedChapterIds
+        : [...log.completedChapterIds, chapterId];
+
+      const nextChapters = prev.chapters.map((ch) =>
+        ch.id === chapterId
+          ? { ...ch, status: 'completed' as const, lastStudiedAt: todayStr }
+          : ch
+      );
+
+      return {
+        ...prev,
+        chapters: nextChapters,
+        dailyLogs: {
+          ...prev.dailyLogs,
+          [todayStr]: {
+            ...log,
+            completedChapterIds: nextCompletedIds,
+          },
+        },
+      };
+    });
+  };
+
+  const handleFlagWeakChapters = (
+    items: Array<{ chapterId: string; reason?: string }>
+  ) => {
+    if (items.length === 0) return;
+    const itemMap = new Map(items.map((x) => [x.chapterId, x.reason]));
+    mutateDb((prev) => ({
+      ...prev,
+      chapters: prev.chapters.map((ch) => {
+        if (!itemMap.has(ch.id)) return ch;
+        const reason = (itemMap.get(ch.id) || '').trim();
+        const existing = ch.notes.trim();
+        const nextNotes =
+          reason && !existing.toLowerCase().includes(reason.toLowerCase())
+            ? existing
+              ? `${existing}\n${reason}`
+              : reason
+            : ch.notes;
+        return {
+          ...ch,
+          isHardOrForgotten: true,
+          weakAlertResolved: false,
+          notes: nextNotes.slice(0, 10000),
+        };
+      }),
+    }));
   };
 
   const handleDecrementRevision = (chapterId: string) => {
@@ -606,18 +726,31 @@ export default function App() {
     });
   };
 
-  const handleUpdateDayNote = (dateStr: string, note: string) => {
-    mutateDb((prev) => {
-      const log = getOrInitDayLog(prev.dailyLogs, dateStr);
-      return {
-        ...prev,
-        dailyLogs: {
-          ...prev.dailyLogs,
-          [dateStr]: { ...log, note },
-        },
-      };
-    });
-  };
+  const handleUpdateDayNote = useCallback(async (dateStr: string, note: string) => {
+    const current = latestDbRef.current;
+    if (!current) return;
+    const log = getOrInitDayLog(current.dailyLogs, dateStr);
+    const hasWeakInNote = hasHardKeywords(note);
+    const nextChapters = hasWeakInNote
+      ? current.chapters.map((ch) =>
+          findWeakSummarySnippetForChapter(ch, note)
+            ? { ...ch, weakAlertResolved: false }
+            : ch
+        )
+      : current.chapters;
+
+    const nextDb: AppDatabase = {
+      ...current,
+      chapters: nextChapters,
+      dailyLogs: {
+        ...current.dailyLogs,
+        [dateStr]: { ...log, note },
+      },
+    };
+    latestDbRef.current = nextDb;
+    setDatabase(nextDb);
+    await saveDatabase(nextDb);
+  }, []);
 
   const handleAddChapter = (data: {
     title: string;
@@ -762,6 +895,17 @@ export default function App() {
     ]
   );
 
+  const reminderCount = useMemo(() => {
+    if (!database) return 0;
+    const today = getTodayDateStr();
+    return detectReminderGroups(
+      database.chapters,
+      database.dailyLogs,
+      database.settings.focusMode,
+      today
+    ).totalUniqueCount;
+  }, [database]);
+
   if (!database) {
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6">
@@ -783,6 +927,7 @@ export default function App() {
           onToggleLanguage={handleToggleLanguage}
           theme={theme}
           onToggleTheme={handleToggleTheme}
+          reminderCount={reminderCount}
         />
 
         <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-4 sm:pt-6">
@@ -805,6 +950,7 @@ export default function App() {
               onIncrementRevision={handleIncrementRevision}
               onUpdateChapterNotes={(id, notes) => handleUpdateChapter(id, { notes })}
               onUpdateDayNote={handleUpdateDayNote}
+              onFlagWeakChapters={handleFlagWeakChapters}
             />
           )}
 
@@ -836,6 +982,18 @@ export default function App() {
               onToggleDateComplete={handleToggleDateComplete}
               onIncrementRevision={handleIncrementRevision}
               onUpdateDayNote={handleUpdateDayNote}
+            />
+          )}
+
+          {activeTab === 'reminders' && (
+            <RemindersView
+              chapters={database.chapters}
+              dailyLogs={database.dailyLogs}
+              focusMode={focusMode}
+              language={language}
+              onChangeFocusMode={handleChangeFocusMode}
+              onResolveRevisionReminder={handleResolveRevisionReminder}
+              onCompleteDueTodayReminder={handleCompleteDueTodayReminder}
             />
           )}
 

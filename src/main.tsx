@@ -6,7 +6,7 @@ import { saveAllFilesForOffline } from './utils/offlineCache';
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker
-      .register('/sw.js')
+      .register('/sw.js', { scope: '/' })
       .then(() => navigator.serviceWorker.ready)
       .then(() => saveAllFilesForOffline())
       .catch(() => {

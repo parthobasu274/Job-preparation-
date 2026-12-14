@@ -3,7 +3,7 @@
   "name": "সমন্বিত চাকরির প্রস্তুতি ট্র্যাকার | Job Prep Tracker",
   "short_name": "JobPrep BD",
   "description": "Offline-first study, revision, and calendar tracker for Bangladesh Bank (AD) and Grade 11–20 Government Job Preparation.",
-  "start_url": ".",
+  "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "background_color": "#F8FAFC",

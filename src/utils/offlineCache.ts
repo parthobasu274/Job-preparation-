@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'jobprep-bd-v3';
+const CACHE_VERSION = 'jobprep-bd-v4';
 const SHELL_CACHE = `${CACHE_VERSION}-shell`;
 const ASSET_CACHE = `${CACHE_VERSION}-assets`;
 const FONT_CACHE = `${CACHE_VERSION}-fonts`;
@@ -26,6 +26,27 @@ function isFontUrl(urlStr: string): boolean {
   } catch {
     return false;
   }
+}
+
+function extractAssetUrlsFromHtml(htmlText: string): string[] {
+  const urls = new Set<string>();
+  const attrRegex = /(?:src|href)=["']([^"']+)["']/gi;
+  let match: RegExpExecArray | null;
+  while ((match = attrRegex.exec(htmlText)) !== null) {
+    const raw = match[1];
+    if (!raw || raw.startsWith('data:') || raw.startsWith('mailto:') || raw.startsWith('#')) {
+      continue;
+    }
+    try {
+      const resolved = new URL(raw, window.location.origin);
+      if (resolved.origin === window.location.origin || isFontUrl(resolved.href)) {
+        urls.add(resolved.href);
+      }
+    } catch {
+      // Ignore malformed URLs
+    }
+  }
+  return Array.from(urls);
 }
 
 function extractFontUrlsFromCss(cssText: string, baseUrl: string): string[] {
@@ -138,15 +159,38 @@ export async function saveAllFilesForOffline(): Promise<{
     return { cachedCount: 0, offlineReady: false };
   }
 
-  const allUrls = collectPageResourceUrls();
+  const urlSet = new Set<string>(collectPageResourceUrls());
   const shellSet = new Set(CORE_SHELL_URLS.map((p) => new URL(p, window.location.origin).href));
+
+  // Explicitly fetch & cache '/', '/index.html', '/manifest.json' in SHELL_CACHE
+  const shellCache = await caches.open(SHELL_CACHE);
+  const indexUrl = new URL('/index.html', window.location.origin).href;
+  const rootUrl = new URL('/', window.location.origin).href;
+  const manifestUrl = new URL('/manifest.json', window.location.origin).href;
+
+  try {
+    const indexRes = await fetch(indexUrl, { cache: 'no-cache' });
+    if (indexRes && indexRes.ok) {
+      await shellCache.put(indexUrl, indexRes.clone());
+      await shellCache.put(rootUrl, indexRes.clone());
+      const html = await indexRes.text();
+      for (const u of extractAssetUrlsFromHtml(html)) {
+        urlSet.add(u);
+      }
+    }
+  } catch {
+    // Fall back to direct cacheSingleUrl attempts below
+  }
+
+  await cacheSingleUrl(SHELL_CACHE, rootUrl);
+  await cacheSingleUrl(SHELL_CACHE, manifestUrl);
+
+  const allUrls = Array.from(urlSet);
 
   await Promise.all(
     allUrls.map(async (urlStr) => {
       if (shellSet.has(urlStr)) {
-        const isRootOrIndex =
-          urlStr.endsWith('/') || urlStr.endsWith('/index.html');
-        await cacheSingleUrl(isRootOrIndex ? SHELL_CACHE : ASSET_CACHE, urlStr);
+        await cacheSingleUrl(SHELL_CACHE, urlStr);
         return;
       }
 

@@ -9,18 +9,37 @@ import {
   RotateCw,
   Trash2,
 } from 'lucide-react';
-import { DailyLog, FocusMode, Language, SyllabusChapter } from '../types';
+import {
+  DailyLog,
+  FocusMode,
+  GeminiConfig,
+  Language,
+  ParsedVoiceAction,
+  PendingVoiceCommand,
+  SyllabusChapter,
+} from '../types';
 import { TEXT, toLocalizedDigits } from '../i18n/translations';
 import { formatReadableDate, formatShortDate, getTodayDateStr } from '../utils/dateUtils';
 import { chapterMatchesFocus } from '../utils/metrics';
 import { FocusModeBar } from './FocusModeBar';
 import { ChapterPickerModal } from './ChapterPickerModal';
+import { SmartRevisionAlert } from './SmartRevisionAlert';
+import { VoiceCommandLogger } from './VoiceCommandLogger';
 
 interface TodayViewProps {
   chapters: SyllabusChapter[];
   dailyLogs: Record<string, DailyLog>;
   focusMode: FocusMode;
   language: Language;
+  isOnline: boolean;
+  geminiConfig: GeminiConfig;
+  pendingCommands: PendingVoiceCommand[];
+  previewActions: ParsedVoiceAction[];
+  onSetPreviewActions: (actions: ParsedVoiceAction[]) => void;
+  onQueueCommand: (transcript: string) => void;
+  onRemoveQueuedCommand: (id: string) => void;
+  onApplyVoiceActions: (actions: ParsedVoiceAction[]) => void;
+  onUpdateGeminiConfig: (patch: Partial<GeminiConfig>) => void;
   onChangeFocusMode: (mode: FocusMode) => void;
   onAddChapterToDate: (dateStr: string, chapterId: string) => void;
   onRemoveChapterFromDate: (dateStr: string, chapterId: string) => void;
@@ -35,6 +54,15 @@ export const TodayView: React.FC<TodayViewProps> = ({
   dailyLogs,
   focusMode,
   language,
+  isOnline,
+  geminiConfig,
+  pendingCommands,
+  previewActions,
+  onSetPreviewActions,
+  onQueueCommand,
+  onRemoveQueuedCommand,
+  onApplyVoiceActions,
+  onUpdateGeminiConfig,
   onChangeFocusMode,
   onAddChapterToDate,
   onRemoveChapterFromDate,
@@ -44,6 +72,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onUpdateDayNote,
 }) => {
   const t = TEXT[language];
+  const hasApiKey = Boolean(geminiConfig.apiKey.trim());
+  const activeModel =
+    geminiConfig.activeModelId || geminiConfig.cachedModels[0]?.id || '';
   const todayStr = getTodayDateStr();
   const todayLog = dailyLogs[todayStr] || {
     date: todayStr,
@@ -128,13 +159,41 @@ export const TodayView: React.FC<TodayViewProps> = ({
         language={language}
       />
 
+      <SmartRevisionAlert
+        chapters={chapters}
+        focusMode={focusMode}
+        geminiConfig={geminiConfig}
+        isOnline={isOnline}
+        language={language}
+        onIncrementRevision={onIncrementRevision}
+        onUpdateGeminiConfig={onUpdateGeminiConfig}
+      />
+
       {/* Today Header & Progress Card */}
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
-            <p className="text-xs font-medium text-indigo-600 dark:text-indigo-400">
-              {formatReadableDate(todayStr, language)}
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-xs font-medium text-indigo-600 dark:text-indigo-400">
+                {formatReadableDate(todayStr, language)}
+              </p>
+              {(!isOnline || hasApiKey) && (
+                <>
+                  <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+                  <span
+                    className={`text-xs font-medium ${
+                      !isOnline
+                        ? 'text-amber-700 dark:text-amber-300'
+                        : 'text-emerald-700 dark:text-emerald-300'
+                    }`}
+                  >
+                    {!isOnline
+                      ? t.ai.statusOffline
+                      : `${t.ai.statusOnlineGemini}${activeModel ? ` (${activeModel})` : ''}`}
+                  </span>
+                </>
+              )}
+            </div>
             <h1 className="mt-1 text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100">
               {t.today.title}
             </h1>
@@ -168,6 +227,20 @@ export const TodayView: React.FC<TodayViewProps> = ({
           </div>
         </div>
       </section>
+
+      <VoiceCommandLogger
+        chapters={chapters}
+        geminiConfig={geminiConfig}
+        isOnline={isOnline}
+        language={language}
+        pendingCommands={pendingCommands}
+        previewActions={previewActions}
+        onSetPreviewActions={onSetPreviewActions}
+        onQueueCommand={onQueueCommand}
+        onRemoveQueuedCommand={onRemoveQueuedCommand}
+        onApplyActions={onApplyVoiceActions}
+        onUpdateGeminiConfig={onUpdateGeminiConfig}
+      />
 
       {/* Main Content Grid: Queue + Daily Note/Upcoming */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

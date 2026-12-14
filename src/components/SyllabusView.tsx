@@ -18,6 +18,7 @@ import {
   ChapterStatus,
   ExamScope,
   FocusMode,
+  GeminiConfig,
   Language,
   SubGroupId,
   SubjectId,
@@ -30,11 +31,15 @@ import { chapterMatchesFocus } from '../utils/metrics';
 import { FocusModeBar } from './FocusModeBar';
 import { ExamPatternModal } from './ExamPatternModal';
 import { ChapterFormModal } from './ChapterFormModal';
+import { ChapterAiTools } from './ChapterAiTools';
 
 interface SyllabusViewProps {
   chapters: SyllabusChapter[];
   focusMode: FocusMode;
   language: Language;
+  isOnline: boolean;
+  geminiConfig: GeminiConfig;
+  onUpdateGeminiConfig: (patch: Partial<GeminiConfig>) => void;
   onChangeFocusMode: (mode: FocusMode) => void;
   onUpdateChapter: (id: string, patch: Partial<SyllabusChapter>) => void;
   onIncrementRevision: (id: string) => void;
@@ -77,6 +82,9 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
   chapters,
   focusMode,
   language,
+  isOnline,
+  geminiConfig,
+  onUpdateGeminiConfig,
   onChangeFocusMode,
   onUpdateChapter,
   onIncrementRevision,
@@ -330,13 +338,45 @@ export const SyllabusView: React.FC<SyllabusViewProps> = ({
               </div>
             </div>
 
+            {/* Hard / Forgotten Flag */}
+            <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(ch.isHardOrForgotten)}
+                onChange={(e) =>
+                  onUpdateChapter(ch.id, { isHardOrForgotten: e.target.checked })
+                }
+                className="h-4 w-4 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+              />
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                {t.ai.hardFlagLabel}
+              </span>
+            </label>
+
+            {/* AI Tools: Memory Hook / Compare + Photo-to-Note (visible when online + API key) */}
+            <ChapterAiTools
+              chapter={ch}
+              geminiConfig={geminiConfig}
+              isOnline={isOnline}
+              language={language}
+              onAppendToNotes={(chapterId, appendedText) => {
+                const target = chapters.find((item) => item.id === chapterId);
+                const existing = target?.notes?.trim() || '';
+                const combined = existing
+                  ? `${existing}\n\n${appendedText}`
+                  : appendedText;
+                onUpdateChapter(chapterId, { notes: combined });
+              }}
+              onUpdateGeminiConfig={onUpdateGeminiConfig}
+            />
+
             {/* Chapter Notes */}
             <div>
               <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
                 {t.syllabus.notesLabel}
               </label>
               <textarea
-                rows={2}
+                rows={3}
                 value={ch.notes}
                 onChange={(e) => onUpdateChapter(ch.id, { notes: e.target.value })}
                 placeholder={t.syllabus.notesPlaceholder}

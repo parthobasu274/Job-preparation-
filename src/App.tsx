@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AppDatabase,
   DailyLog,
   ExamScope,
   FocusMode,
+  GeminiConfig,
   Language,
   NavTab,
+  ParsedVoiceAction,
+  PendingVoiceCommand,
   SubGroupId,
   SubjectId,
   SyllabusChapter,
@@ -24,6 +27,11 @@ import { SyllabusView } from './components/SyllabusView';
 import { CalendarView } from './components/CalendarView';
 import { ProgressSettingsView } from './components/ProgressSettingsView';
 import { usePWAInstall } from './hooks/usePWAInstall';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import {
+  discoverGeminiModels,
+  parseVoiceCommandWithGemini,
+} from './services/geminiService';
 
 function getOrInitDayLog(
   logs: Record<string, DailyLog>,
@@ -43,7 +51,12 @@ function getOrInitDayLog(
 export default function App() {
   const [database, setDatabase] = useState<AppDatabase | null>(null);
   const [activeTab, setActiveTab] = useState<NavTab>('today');
+  const [previewActions, setPreviewActions] = useState<ParsedVoiceAction[]>([]);
   const pwaInstall = usePWAInstall();
+  const isOnline = useOnlineStatus();
+
+  const processingQueueRef = useRef(false);
+  const discoveredKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -75,6 +88,243 @@ export default function App() {
     },
     []
   );
+
+  const handleUpdateGeminiConfig = useCallback(
+    (patch: Partial<GeminiConfig>) => {
+      mutateDb((prev) => ({
+        ...prev,
+        geminiConfig: {
+          ...prev.geminiConfig,
+          ...patch,
+          cooldowns: patch.cooldowns ?? prev.geminiConfig.cooldowns,
+          cachedModels: patch.cachedModels ?? prev.geminiConfig.cachedModels,
+        },
+      }));
+    },
+    [mutateDb]
+  );
+
+  const handleQueueCommand = useCallback(
+    (transcript: string) => {
+      const clean = transcript.trim().slice(0, 2000);
+      if (!clean) return;
+      const newCmd: PendingVoiceCommand = {
+        id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        transcript: clean,
+        createdAt: new Date().toISOString(),
+        status: 'pending',
+      };
+      mutateDb((prev) => ({
+        ...prev,
+        pendingVoiceCommands: [...prev.pendingVoiceCommands, newCmd].slice(-25),
+      }));
+    },
+    [mutateDb]
+  );
+
+  const handleRemoveQueuedCommand = useCallback(
+    (id: string) => {
+      mutateDb((prev) => ({
+        ...prev,
+        pendingVoiceCommands: prev.pendingVoiceCommands.filter((c) => c.id !== id),
+      }));
+    },
+    [mutateDb]
+  );
+
+  const handleApplyVoiceActions = useCallback(
+    (actions: ParsedVoiceAction[]) => {
+      const enabledActions = actions.filter((a) => a.enabled);
+      if (enabledActions.length === 0) {
+        setPreviewActions([]);
+        return;
+      }
+
+      const todayStr = getTodayDateStr();
+      const nowIso = new Date().toISOString();
+
+      mutateDb((prev) => {
+        let nextChapters = [...prev.chapters];
+        const nextLogs = { ...prev.dailyLogs };
+
+        for (const act of enabledActions) {
+          if (act.type === 'complete_chapter') {
+            nextChapters = nextChapters.map((ch) =>
+              ch.id === act.chapterId
+                ? { ...ch, status: 'completed', lastStudiedAt: todayStr }
+                : ch
+            );
+            const todayLog = getOrInitDayLog(nextLogs, todayStr);
+            if (!todayLog.completedChapterIds.includes(act.chapterId)) {
+              nextLogs[todayStr] = {
+                ...todayLog,
+                completedChapterIds: [...todayLog.completedChapterIds, act.chapterId],
+              };
+            }
+          } else if (act.type === 'increment_revision') {
+            nextChapters = nextChapters.map((ch) =>
+              ch.id === act.chapterId
+                ? {
+                    ...ch,
+                    currentRevisions: ch.currentRevisions + 1,
+                    lastStudiedAt: todayStr,
+                  }
+                : ch
+            );
+            const todayLog = getOrInitDayLog(nextLogs, todayStr);
+            nextLogs[todayStr] = {
+              ...todayLog,
+              revisedEvents: [
+                ...todayLog.revisedEvents,
+                { chapterId: act.chapterId, timestamp: nowIso },
+              ],
+            };
+          } else if (act.type === 'append_note') {
+            const textToAppend = (act.noteText || '').trim();
+            if (textToAppend) {
+              nextChapters = nextChapters.map((ch) => {
+                if (ch.id !== act.chapterId) return ch;
+                const existing = ch.notes.trim();
+                const combined = existing ? `${existing}\n${textToAppend}` : textToAppend;
+                return { ...ch, notes: combined.slice(0, 10000) };
+              });
+            }
+          } else if (act.type === 'flag_forgotten_or_hard') {
+            nextChapters = nextChapters.map((ch) =>
+              ch.id === act.chapterId
+                ? { ...ch, isHardOrForgotten: Boolean(act.isHard ?? true) }
+                : ch
+            );
+          } else if (act.type === 'schedule_calendar_date') {
+            const targetDate =
+              act.date && /^\d{4}-\d{2}-\d{2}$/.test(act.date) ? act.date : todayStr;
+            const targetLog = getOrInitDayLog(nextLogs, targetDate);
+            if (!targetLog.plannedChapterIds.includes(act.chapterId)) {
+              nextLogs[targetDate] = {
+                ...targetLog,
+                plannedChapterIds: [...targetLog.plannedChapterIds, act.chapterId],
+              };
+            }
+          }
+        }
+
+        return {
+          ...prev,
+          chapters: nextChapters,
+          dailyLogs: nextLogs,
+        };
+      });
+
+      setPreviewActions([]);
+    },
+    [mutateDb]
+  );
+
+  const latestDbRef = useRef<AppDatabase | null>(database);
+  latestDbRef.current = database;
+
+  const isDbLoaded = Boolean(database);
+  const currentApiKey = database?.geminiConfig.apiKey.trim() || '';
+  const pendingCount =
+    database?.pendingVoiceCommands.filter((c) => c.status === 'pending').length ?? 0;
+
+  // Auto-discover available Gemini models & auto-process offline queued voice commands when back online
+  useEffect(() => {
+    if (!isDbLoaded || !isOnline || !currentApiKey) return;
+    const dbSnapshot = latestDbRef.current;
+    if (!dbSnapshot) return;
+
+    if (
+      dbSnapshot.geminiConfig.cachedModels.length === 0 &&
+      discoveredKeyRef.current !== currentApiKey
+    ) {
+      discoveredKeyRef.current = currentApiKey;
+      void discoverGeminiModels(currentApiKey)
+        .then((models) => {
+          if (models.length === 0) return;
+          handleUpdateGeminiConfig({
+            cachedModels: models,
+            activeModelId: latestDbRef.current?.geminiConfig.activeModelId || models[0].id,
+            modelsFetchedAt: new Date().toISOString(),
+          });
+        })
+        .catch(() => {
+          // Allow user to retry manually from Settings
+        });
+    }
+
+    const pendingItems = dbSnapshot.pendingVoiceCommands.filter(
+      (c) => c.status === 'pending'
+    );
+    if (pendingItems.length === 0 || processingQueueRef.current) {
+      return;
+    }
+
+    processingQueueRef.current = true;
+    const todayStr = getTodayDateStr();
+
+    void (async () => {
+      try {
+        let runningConfig = dbSnapshot.geminiConfig;
+        const resolvedIds = new Set<string>();
+        const failedUpdates = new Map<string, string>();
+        const collectedActions: ParsedVoiceAction[] = [];
+
+        for (const cmd of pendingItems) {
+          if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            break;
+          }
+          try {
+            const res = await parseVoiceCommandWithGemini({
+              config: runningConfig,
+              transcript: cmd.transcript,
+              chapters: latestDbRef.current?.chapters || dbSnapshot.chapters,
+              todayStr,
+              onConfigUpdate: (patch) => {
+                runningConfig = { ...runningConfig, ...patch };
+                handleUpdateGeminiConfig(patch);
+              },
+            });
+
+            if (res.actions.length > 0) {
+              collectedActions.push(...res.actions);
+              resolvedIds.add(cmd.id);
+            } else {
+              failedUpdates.set(
+                cmd.id,
+                dbSnapshot.settings.language === 'bn'
+                  ? 'কোনো অধ্যায় মেলানো যায়নি'
+                  : 'No matching chapter found'
+              );
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Failed';
+            if (msg === 'OFFLINE') break;
+            failedUpdates.set(cmd.id, msg.slice(0, 200));
+          }
+        }
+
+        if (resolvedIds.size > 0 || failedUpdates.size > 0) {
+          mutateDb((prev) => ({
+            ...prev,
+            pendingVoiceCommands: prev.pendingVoiceCommands
+              .filter((c) => !resolvedIds.has(c.id))
+              .map((c) =>
+                failedUpdates.has(c.id)
+                  ? { ...c, status: 'failed' as const, error: failedUpdates.get(c.id) }
+                  : c
+              ),
+          }));
+        }
+
+        if (collectedActions.length > 0) {
+          setPreviewActions((prev) => [...prev, ...collectedActions]);
+        }
+      } finally {
+        processingQueueRef.current = false;
+      }
+    })();
+  }, [isDbLoaded, isOnline, currentApiKey, pendingCount, handleUpdateGeminiConfig, mutateDb]);
 
   const handleToggleLanguage = () => {
     mutateDb((prev) => ({
@@ -392,6 +642,7 @@ export default function App() {
       return {
         ...fresh,
         settings: prev.settings,
+        geminiConfig: prev.geminiConfig,
       };
     });
   };
@@ -416,6 +667,8 @@ export default function App() {
         onToggleLanguage={handleToggleLanguage}
         theme={theme}
         onToggleTheme={handleToggleTheme}
+        isOnline={isOnline}
+        geminiConfig={database.geminiConfig}
       />
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-4 sm:pt-6">
@@ -425,6 +678,15 @@ export default function App() {
             dailyLogs={database.dailyLogs}
             focusMode={focusMode}
             language={language}
+            isOnline={isOnline}
+            geminiConfig={database.geminiConfig}
+            pendingCommands={database.pendingVoiceCommands}
+            previewActions={previewActions}
+            onSetPreviewActions={setPreviewActions}
+            onQueueCommand={handleQueueCommand}
+            onRemoveQueuedCommand={handleRemoveQueuedCommand}
+            onApplyVoiceActions={handleApplyVoiceActions}
+            onUpdateGeminiConfig={handleUpdateGeminiConfig}
             onChangeFocusMode={handleChangeFocusMode}
             onAddChapterToDate={handleAddChapterToDate}
             onRemoveChapterFromDate={handleRemoveChapterFromDate}
@@ -440,6 +702,9 @@ export default function App() {
             chapters={database.chapters}
             focusMode={focusMode}
             language={language}
+            isOnline={isOnline}
+            geminiConfig={database.geminiConfig}
+            onUpdateGeminiConfig={handleUpdateGeminiConfig}
             onChangeFocusMode={handleChangeFocusMode}
             onUpdateChapter={handleUpdateChapter}
             onIncrementRevision={handleIncrementRevision}
@@ -470,6 +735,8 @@ export default function App() {
           <ProgressSettingsView
             database={database}
             pwaInstall={pwaInstall}
+            isOnline={isOnline}
+            onUpdateGeminiConfig={handleUpdateGeminiConfig}
             onChangeLanguage={handleChangeLanguage}
             onChangeTheme={handleChangeTheme}
             onChangeFocusMode={handleChangeFocusMode}
@@ -482,3 +749,4 @@ export default function App() {
     </div>
   );
 }
+

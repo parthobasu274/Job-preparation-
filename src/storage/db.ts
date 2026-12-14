@@ -4,7 +4,10 @@ import {
   DailyLog,
   ExamScope,
   FocusMode,
+  GeminiConfig,
+  GeminiModelInfo,
   Language,
+  PendingVoiceCommand,
   SubjectId,
   SyllabusChapter,
   ThemeMode,
@@ -20,6 +23,14 @@ const RECORD_KEY = 'main';
 const FALLBACK_LS_KEY = 'jobprep_fallback_state';
 const THEME_LS_KEY = 'jobprep_theme';
 
+export function createDefaultGeminiConfig(): GeminiConfig {
+  return {
+    apiKey: '',
+    cachedModels: [],
+    cooldowns: {},
+  };
+}
+
 export function createDefaultDatabase(): AppDatabase {
   return {
     version: 1,
@@ -30,6 +41,8 @@ export function createDefaultDatabase(): AppDatabase {
       theme: 'light',
       focusMode: 'combined',
     },
+    geminiConfig: createDefaultGeminiConfig(),
+    pendingVoiceCommands: [],
     updatedAt: new Date().toISOString(),
   };
 }
@@ -207,8 +220,9 @@ export function sanitizeDatabase(raw: unknown): AppDatabase | null {
       practiceDone: Boolean(c.practiceDone),
       currentRevisions,
       targetRevisions,
-      notes: safeString(c.notes, 5000),
+      notes: safeString(c.notes, 10000),
       isCustom: Boolean(c.isCustom),
+      isHardOrForgotten: Boolean(c.isHardOrForgotten),
       order: typeof c.order === 'number' ? c.order : i + 1,
       lastStudiedAt:
         typeof c.lastStudiedAt === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(c.lastStudiedAt)
@@ -229,10 +243,22 @@ export function sanitizeDatabase(raw: unknown): AppDatabase | null {
       const l = entry as Record<string, unknown>;
 
       const plannedChapterIds = Array.isArray(l.plannedChapterIds)
-        ? Array.from(new Set(l.plannedChapterIds.filter((x): x is string => typeof x === 'string' && seenIds.has(x))))
+        ? Array.from(
+            new Set(
+              l.plannedChapterIds.filter(
+                (x): x is string => typeof x === 'string' && seenIds.has(x)
+              )
+            )
+          )
         : [];
       const completedChapterIds = Array.isArray(l.completedChapterIds)
-        ? Array.from(new Set(l.completedChapterIds.filter((x): x is string => typeof x === 'string' && seenIds.has(x))))
+        ? Array.from(
+            new Set(
+              l.completedChapterIds.filter(
+                (x): x is string => typeof x === 'string' && seenIds.has(x)
+              )
+            )
+          )
         : [];
       const revisedEvents = Array.isArray(l.revisedEvents)
         ? l.revisedEvents
@@ -276,11 +302,72 @@ export function sanitizeDatabase(raw: unknown): AppDatabase | null {
       : 'combined',
   };
 
+  // Sanitize optional Gemini config
+  const rawGemini =
+    obj.geminiConfig && typeof obj.geminiConfig === 'object' && !Array.isArray(obj.geminiConfig)
+      ? (obj.geminiConfig as Record<string, unknown>)
+      : {};
+
+  const cachedModels: GeminiModelInfo[] = Array.isArray(rawGemini.cachedModels)
+    ? rawGemini.cachedModels
+        .filter(
+          (m): m is Record<string, unknown> =>
+            Boolean(m) &&
+            typeof m === 'object' &&
+            typeof (m as Record<string, unknown>).id === 'string'
+        )
+        .map((m) => ({
+          id: safeString(m.id, 120),
+          displayName: safeString(m.displayName, 160) || safeString(m.id, 120),
+          supportsMultimodal: Boolean(m.supportsMultimodal),
+        }))
+        .slice(0, 40)
+    : [];
+
+  const cooldowns: Record<string, number> = {};
+  if (rawGemini.cooldowns && typeof rawGemini.cooldowns === 'object' && !Array.isArray(rawGemini.cooldowns)) {
+    for (const [k, v] of Object.entries(rawGemini.cooldowns as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > Date.now()) {
+        cooldowns[safeString(k, 120)] = v;
+      }
+    }
+  }
+
+  const geminiConfig: GeminiConfig = {
+    apiKey: safeString(rawGemini.apiKey, 200).trim(),
+    cachedModels,
+    modelsFetchedAt: safeString(rawGemini.modelsFetchedAt, 60) || undefined,
+    activeModelId: safeString(rawGemini.activeModelId, 120) || undefined,
+    cooldowns,
+  };
+
+  // Sanitize pending voice commands queue
+  const pendingVoiceCommands: PendingVoiceCommand[] = Array.isArray(obj.pendingVoiceCommands)
+    ? obj.pendingVoiceCommands
+        .filter(
+          (cmd): cmd is Record<string, unknown> =>
+            Boolean(cmd) &&
+            typeof cmd === 'object' &&
+            typeof (cmd as Record<string, unknown>).id === 'string' &&
+            typeof (cmd as Record<string, unknown>).transcript === 'string'
+        )
+        .map((cmd) => ({
+          id: safeString(cmd.id, 80),
+          transcript: safeString(cmd.transcript, 2000),
+          createdAt: safeString(cmd.createdAt, 60) || new Date().toISOString(),
+          status: (cmd.status === 'failed' ? 'failed' : 'pending') as 'pending' | 'failed',
+          error: safeString(cmd.error, 300) || undefined,
+        }))
+        .slice(0, 25)
+    : [];
+
   return {
     version: 1,
     chapters,
     dailyLogs,
     settings,
+    geminiConfig,
+    pendingVoiceCommands,
     updatedAt: safeString(obj.updatedAt, 60) || new Date().toISOString(),
   };
 }

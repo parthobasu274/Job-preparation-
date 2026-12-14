@@ -1,12 +1,18 @@
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
+import { saveAllFilesForOffline } from './utils/offlineCache';
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch(() => {
-      // Service worker registration failed or unsupported in current context
-    });
+    navigator.serviceWorker
+      .register('/sw.js')
+      .then(() => navigator.serviceWorker.ready)
+      .then(() => saveAllFilesForOffline())
+      .catch(() => {
+        // Fallback: still attempt CacheStorage warmup if SW registration is restricted
+        void saveAllFilesForOffline();
+      });
   });
 }
 

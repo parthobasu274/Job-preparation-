@@ -30,6 +30,7 @@ export interface SyllabusChapter {
   targetRevisions: number;
   notes: string;
   isCustom?: boolean;
+  isHardOrForgotten?: boolean;
   order: number;
   lastStudiedAt?: string; // YYYY-MM-DD
 }
@@ -53,10 +54,52 @@ export interface UserSettings {
   focusMode: FocusMode;
 }
 
+export interface GeminiModelInfo {
+  id: string;
+  displayName: string;
+  supportsMultimodal: boolean;
+}
+
+export interface GeminiConfig {
+  apiKey: string;
+  cachedModels: GeminiModelInfo[];
+  modelsFetchedAt?: string;
+  activeModelId?: string;
+  cooldowns: Record<string, number>;
+}
+
+export type VoiceActionType =
+  | 'complete_chapter'
+  | 'increment_revision'
+  | 'append_note'
+  | 'flag_forgotten_or_hard'
+  | 'schedule_calendar_date';
+
+export interface ParsedVoiceAction {
+  id: string;
+  type: VoiceActionType;
+  chapterId: string;
+  chapterTitle: string;
+  noteText?: string;
+  date?: string; // YYYY-MM-DD
+  isHard?: boolean;
+  enabled: boolean;
+}
+
+export interface PendingVoiceCommand {
+  id: string;
+  transcript: string;
+  createdAt: string;
+  status: 'pending' | 'failed';
+  error?: string;
+}
+
 export interface AppDatabase {
   version: number;
   chapters: SyllabusChapter[];
   dailyLogs: Record<string, DailyLog>;
   settings: UserSettings;
+  geminiConfig: GeminiConfig;
+  pendingVoiceCommands: PendingVoiceCommand[];
   updatedAt: string;
 }

@@ -1,8 +1,7 @@
 import React from 'react';
 import { CalendarDays, CheckCircle2, Layers, PieChart, Moon, Sun, WifiOff } from 'lucide-react';
-import { Language, NavTab, ThemeMode } from '../types';
+import { GeminiConfig, Language, NavTab, ThemeMode } from '../types';
 import { TEXT } from '../i18n/translations';
-import { useOnlineStatus } from '../hooks/useOnlineStatus';
 
 interface HeaderNavProps {
   activeTab: NavTab;
@@ -11,6 +10,8 @@ interface HeaderNavProps {
   onToggleLanguage: () => void;
   theme: ThemeMode;
   onToggleTheme: () => void;
+  isOnline: boolean;
+  geminiConfig: GeminiConfig;
 }
 
 export const HeaderNav: React.FC<HeaderNavProps> = ({
@@ -20,9 +21,13 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
   onToggleLanguage,
   theme,
   onToggleTheme,
+  isOnline,
+  geminiConfig,
 }) => {
   const t = TEXT[language];
-  const isOnline = useOnlineStatus();
+  const hasApiKey = Boolean(geminiConfig.apiKey.trim());
+  const activeModel =
+    geminiConfig.activeModelId || geminiConfig.cachedModels[0]?.id || '';
 
   const navItems: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
     { id: 'today', label: t.nav.today, icon: <CheckCircle2 className="w-5 h-5" /> },
@@ -75,8 +80,21 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
             })}
           </nav>
 
-          {/* Zone 3: Compact Language & Theme controls */}
+          {/* Zone 3: Status indicator + Language & Theme controls */}
           <div className="flex items-center gap-2 shrink-0">
+            {(!isOnline || (isOnline && hasApiKey)) && (
+              <span
+                className={`hidden lg:inline-flex items-center px-2.5 py-1 rounded-lg text-[11px] font-medium whitespace-nowrap border ${
+                  !isOnline
+                    ? 'border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200'
+                    : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200'
+                }`}
+              >
+                {!isOnline
+                  ? t.ai.statusOffline
+                  : `${t.ai.statusOnlineGemini}${activeModel ? ` (${activeModel})` : ''}`}
+              </span>
+            )}
             <button
               type="button"
               onClick={onToggleLanguage}

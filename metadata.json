@@ -1,0 +1,6 @@
+{
+  "name": "Job Prep Tracker — সমন্বিত চাকরির প্রস্তুতি",
+  "description": "Offline-first study, revision, and calendar tracker for Bangladesh Bank (AD) and Grade 11–20 Government Job Preparation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

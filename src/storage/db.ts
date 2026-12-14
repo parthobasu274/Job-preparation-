@@ -1,0 +1,286 @@
+import {
+  AppDatabase,
+  ChapterStatus,
+  DailyLog,
+  ExamScope,
+  FocusMode,
+  Language,
+  SubjectId,
+  SyllabusChapter,
+  ThemeMode,
+  TrackType,
+  UserSettings,
+} from '../types';
+import { createInitialChapters } from '../data/syllabusSeed';
+
+const DB_NAME = 'job_prep_tracker_db';
+const DB_VERSION = 1;
+const STORE_NAME = 'app_state';
+const RECORD_KEY = 'main';
+const FALLBACK_LS_KEY = 'jobprep_fallback_state';
+const THEME_LS_KEY = 'jobprep_theme';
+
+export function createDefaultDatabase(): AppDatabase {
+  return {
+    version: 1,
+    chapters: createInitialChapters(),
+    dailyLogs: {},
+    settings: {
+      language: 'bn',
+      theme: 'light',
+      focusMode: 'combined',
+    },
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function openDB(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof window === 'undefined' || !('indexedDB' in window)) {
+      reject(new Error('IndexedDB not supported'));
+      return;
+    }
+    const request = window.indexedDB.open(DB_NAME, DB_VERSION);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        db.createObjectStore(STORE_NAME);
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('Failed to open IndexedDB'));
+  });
+}
+
+export async function loadDatabase(): Promise<AppDatabase> {
+  try {
+    const db = await openDB();
+    const record = await new Promise<unknown>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.get(RECORD_KEY);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+
+    if (record && typeof record === 'object') {
+      const validated = sanitizeDatabase(record);
+      if (validated) {
+        syncThemeLocalStorage(validated.settings.theme);
+        return validated;
+      }
+    }
+  } catch {
+    // Fallback to localStorage below
+  }
+
+  try {
+    const raw = window.localStorage.getItem(FALLBACK_LS_KEY);
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      const validated = sanitizeDatabase(parsed);
+      if (validated) {
+        syncThemeLocalStorage(validated.settings.theme);
+        return validated;
+      }
+    }
+  } catch {
+    // Ignore parse errors
+  }
+
+  const fresh = createDefaultDatabase();
+  await saveDatabase(fresh);
+  return fresh;
+}
+
+export async function saveDatabase(data: AppDatabase): Promise<void> {
+  const payload: AppDatabase = {
+    ...data,
+    updatedAt: new Date().toISOString(),
+  };
+
+  syncThemeLocalStorage(payload.settings.theme);
+
+  // Always write compact fallback copy for resilience
+  try {
+    window.localStorage.setItem(FALLBACK_LS_KEY, JSON.stringify(payload));
+  } catch {
+    // Quota exceeded or private mode
+  }
+
+  try {
+    const db = await openDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.put(payload, RECORD_KEY);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+  } catch {
+    // localStorage fallback already persisted above
+  }
+}
+
+export function syncThemeLocalStorage(theme: ThemeMode): void {
+  try {
+    window.localStorage.setItem(THEME_LS_KEY, theme);
+  } catch {
+    // Ignore
+  }
+}
+
+const VALID_SUBJECTS: SubjectId[] = ['bangla', 'english', 'math', 'gk'];
+const VALID_TRACKS: TrackType[] = ['common', 'bank', 'grade_11_20'];
+const VALID_SCOPES: ExamScope[] = ['Preli', 'Written', 'Preli + Written'];
+const VALID_STATUSES: ChapterStatus[] = ['to_read', 'reading', 'completed', 'needs_revision'];
+const VALID_FOCUS: FocusMode[] = ['combined', 'bank', 'grade_11_20'];
+const VALID_LANGS: Language[] = ['bn', 'en'];
+const VALID_THEMES: ThemeMode[] = ['light', 'dark'];
+
+function safeString(val: unknown, maxLen = 2000): string {
+  if (typeof val !== 'string') return '';
+  return val.slice(0, maxLen);
+}
+
+export function sanitizeDatabase(raw: unknown): AppDatabase | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+
+  if (!Array.isArray(obj.chapters) || obj.chapters.length === 0) return null;
+
+  const chapters: SyllabusChapter[] = [];
+  const seenIds = new Set<string>();
+
+  for (let i = 0; i < obj.chapters.length; i++) {
+    const item = obj.chapters[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const c = item as Record<string, unknown>;
+
+    const id = safeString(c.id, 80).trim();
+    const title = safeString(c.title, 400).trim();
+    if (!id || !title || seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    const subject = VALID_SUBJECTS.includes(c.subject as SubjectId)
+      ? (c.subject as SubjectId)
+      : 'gk';
+    const track = VALID_TRACKS.includes(c.track as TrackType)
+      ? (c.track as TrackType)
+      : 'common';
+    const scope = VALID_SCOPES.includes(c.scope as ExamScope)
+      ? (c.scope as ExamScope)
+      : 'Preli + Written';
+    const status = VALID_STATUSES.includes(c.status as ChapterStatus)
+      ? (c.status as ChapterStatus)
+      : 'to_read';
+
+    const starsRaw = typeof c.stars === 'number' ? Math.round(c.stars) : 3;
+    const stars = Math.min(5, Math.max(1, starsRaw));
+
+    const targetRaw = typeof c.targetRevisions === 'number' ? Math.round(c.targetRevisions) : 3;
+    const targetRevisions = Math.min(30, Math.max(1, targetRaw));
+
+    const currRaw = typeof c.currentRevisions === 'number' ? Math.round(c.currentRevisions) : 0;
+    const currentRevisions = Math.min(999, Math.max(0, currRaw));
+
+    const subGroup =
+      c.subGroup === 'ict_economy_banking' ||
+      c.subGroup === 'bangladesh_affairs' ||
+      c.subGroup === 'international_affairs'
+        ? c.subGroup
+        : undefined;
+
+    chapters.push({
+      id,
+      subject,
+      subGroup,
+      title,
+      track,
+      stars,
+      scope,
+      tip: safeString(c.tip, 500) || undefined,
+      status,
+      theoryDone: Boolean(c.theoryDone),
+      practiceDone: Boolean(c.practiceDone),
+      currentRevisions,
+      targetRevisions,
+      notes: safeString(c.notes, 5000),
+      isCustom: Boolean(c.isCustom),
+      order: typeof c.order === 'number' ? c.order : i + 1,
+      lastStudiedAt:
+        typeof c.lastStudiedAt === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(c.lastStudiedAt)
+          ? c.lastStudiedAt
+          : undefined,
+    });
+  }
+
+  if (chapters.length === 0) return null;
+
+  const dailyLogs: Record<string, DailyLog> = {};
+  if (obj.dailyLogs && typeof obj.dailyLogs === 'object' && !Array.isArray(obj.dailyLogs)) {
+    const rawLogs = obj.dailyLogs as Record<string, unknown>;
+    for (const dateKey of Object.keys(rawLogs)) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) continue;
+      const entry = rawLogs[dateKey];
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const l = entry as Record<string, unknown>;
+
+      const plannedChapterIds = Array.isArray(l.plannedChapterIds)
+        ? Array.from(new Set(l.plannedChapterIds.filter((x): x is string => typeof x === 'string' && seenIds.has(x))))
+        : [];
+      const completedChapterIds = Array.isArray(l.completedChapterIds)
+        ? Array.from(new Set(l.completedChapterIds.filter((x): x is string => typeof x === 'string' && seenIds.has(x))))
+        : [];
+      const revisedEvents = Array.isArray(l.revisedEvents)
+        ? l.revisedEvents
+            .filter(
+              (ev): ev is { chapterId: string; timestamp: string } =>
+                Boolean(ev) &&
+                typeof ev === 'object' &&
+                typeof (ev as Record<string, unknown>).chapterId === 'string' &&
+                seenIds.has((ev as Record<string, unknown>).chapterId as string)
+            )
+            .map((ev) => ({
+              chapterId: ev.chapterId,
+              timestamp: safeString(ev.timestamp, 60) || new Date().toISOString(),
+            }))
+        : [];
+
+      dailyLogs[dateKey] = {
+        date: dateKey,
+        plannedChapterIds,
+        completedChapterIds,
+        revisedEvents,
+        note: safeString(l.note, 4000),
+      };
+    }
+  }
+
+  const rawSettings =
+    obj.settings && typeof obj.settings === 'object' && !Array.isArray(obj.settings)
+      ? (obj.settings as Record<string, unknown>)
+      : {};
+
+  const settings: UserSettings = {
+    language: VALID_LANGS.includes(rawSettings.language as Language)
+      ? (rawSettings.language as Language)
+      : 'bn',
+    theme: VALID_THEMES.includes(rawSettings.theme as ThemeMode)
+      ? (rawSettings.theme as ThemeMode)
+      : 'light',
+    focusMode: VALID_FOCUS.includes(rawSettings.focusMode as FocusMode)
+      ? (rawSettings.focusMode as FocusMode)
+      : 'combined',
+  };
+
+  return {
+    version: 1,
+    chapters,
+    dailyLogs,
+    settings,
+    updatedAt: safeString(obj.updatedAt, 60) || new Date().toISOString(),
+  };
+}

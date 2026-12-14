@@ -1,20 +1,15 @@
-const CACHE_VERSION = 'jobprep-bd-v4';
-const SHELL_CACHE = `${CACHE_VERSION}-shell`;
-const ASSET_CACHE = `${CACHE_VERSION}-assets`;
-const FONT_CACHE = `${CACHE_VERSION}-fonts`;
+const CACHE_NAME = 'job-prep-v3';
 
-const CORE_SHELL_URLS = [
-  '/',
-  '/index.html',
-  '/manifest.json',
-  '/icon.svg',
-  '/pwa-192x192.png',
-  '/pwa-512x512.png',
-  '/pwa-maskable-512x512.png',
-  '/apple-touch-icon.png',
+const PRECACHE_URLS = [
+  './',
+  './index.html',
+  './manifest.json',
+  './icon.svg',
+  './pwa-192x192.png',
+  './pwa-512x512.png',
+  './pwa-maskable-512x512.png',
+  './apple-touch-icon.png',
 ];
-
-const CORE_SHELL_PATH_SET = new Set(CORE_SHELL_URLS);
 
 function isFontRequest(url) {
   return (
@@ -23,78 +18,6 @@ function isFontRequest(url) {
     url.hostname === 'fonts.maateen.me' ||
     /\.(?:woff2?|ttf|otf|eot)(?:\?|$)/i.test(url.pathname)
   );
-}
-
-function isFontCssRequest(url, request) {
-  return (
-    url.hostname === 'fonts.googleapis.com' ||
-    request.destination === 'style' ||
-    /\.css(?:\?|$)/i.test(url.pathname)
-  );
-}
-
-function isStaticAsset(url) {
-  return (
-    url.pathname.startsWith('/assets/') ||
-    /\.(?:js|mjs|css|png|jpg|jpeg|svg|webp|ico|json|webmanifest|woff2?|ttf|otf|eot)(?:\?|$)/i.test(
-      url.pathname
-    )
-  );
-}
-
-async function fetchWithTimeout(input, init, timeoutMs) {
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  let timerId = null;
-  try {
-    if (controller && timeoutMs > 0) {
-      timerId = setTimeout(() => controller.abort(), timeoutMs);
-    }
-    return await fetch(input, {
-      ...(init || {}),
-      ...(controller ? { signal: controller.signal } : {}),
-    });
-  } finally {
-    if (timerId !== null) {
-      clearTimeout(timerId);
-    }
-  }
-}
-
-async function fetchAndStore(cacheName, urlString, fetchOptions) {
-  try {
-    const url = new URL(urlString, self.location.origin);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-
-    const cache = await caches.open(cacheName);
-    let response = null;
-
-    try {
-      response = await fetchWithTimeout(
-        url.href,
-        {
-          mode: url.origin === self.location.origin ? 'same-origin' : 'cors',
-          ...(fetchOptions || {}),
-        },
-        8000
-      );
-    } catch {
-      if (url.origin !== self.location.origin) {
-        response = await fetchWithTimeout(
-          url.href,
-          { mode: 'no-cors', ...(fetchOptions || {}) },
-          8000
-        );
-      }
-    }
-
-    if (response && (response.ok || response.type === 'opaque')) {
-      await cache.put(url.href, response.clone());
-      return response;
-    }
-  } catch {
-    // Ignore individual network failures so remaining assets still cache cleanly
-  }
-  return null;
 }
 
 function extractAssetUrlsFromHtml(htmlText) {
@@ -112,139 +35,90 @@ function extractAssetUrlsFromHtml(htmlText) {
         urls.add(resolved.href);
       }
     } catch {
-      // Ignore malformed URLs
+      // Ignore invalid URLs
     }
   }
   return Array.from(urls);
 }
 
-function extractFontUrlsFromCss(cssText, baseUrl) {
-  const urls = new Set();
-  const urlRegex = /url\((['"]?)([^'")]+)\1\)/gi;
-  let match;
-  while ((match = urlRegex.exec(cssText)) !== null) {
-    const raw = match[2];
-    if (!raw || raw.startsWith('data:')) continue;
+async function safeCacheOne(cache, urlStr) {
+  try {
+    const url = new URL(urlStr, self.location.origin);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+
+    let res = null;
     try {
-      const resolved = new URL(raw, baseUrl);
-      urls.add(resolved.href);
+      res = await fetch(url.href, {
+        mode: url.origin === self.location.origin ? 'same-origin' : 'cors',
+      });
     } catch {
-      // Ignore invalid font URL
+      if (url.origin !== self.location.origin) {
+        res = await fetch(url.href, { mode: 'no-cors' });
+      }
     }
-  }
-  return Array.from(urls);
-}
 
-async function precacheAppShellAndBundles() {
-  // 1. Pre-cache core shell URLs (/, /index.html, /manifest.json, icons)
-  await Promise.all(
-    CORE_SHELL_URLS.map((path) => fetchAndStore(SHELL_CACHE, path))
-  );
-
-  // 2. Fetch fresh index.html and extract all bundled /assets/* JS/CSS + external font CSS
-  try {
-    const indexRes = await fetchWithTimeout('/index.html', { cache: 'reload' }, 6000);
-    if (indexRes && indexRes.ok) {
-      const shellCache = await caches.open(SHELL_CACHE);
-      await shellCache.put('/index.html', indexRes.clone());
-      await shellCache.put('/', indexRes.clone());
-
-      const html = await indexRes.text();
-      const assetUrls = extractAssetUrlsFromHtml(html);
-
-      await Promise.all(
-        assetUrls.map(async (assetUrl) => {
-          const parsed = new URL(assetUrl);
-          if (isFontRequest(parsed)) {
-            const cssRes = await fetchAndStore(FONT_CACHE, assetUrl);
-            if (cssRes && cssRes.ok) {
-              const cssText = await cssRes.clone().text();
-              const fontFileUrls = extractFontUrlsFromCss(cssText, assetUrl);
-              await Promise.all(
-                fontFileUrls.map((fUrl) => fetchAndStore(FONT_CACHE, fUrl))
-              );
-            }
-          } else if (
-            parsed.origin === self.location.origin &&
-            CORE_SHELL_PATH_SET.has(parsed.pathname)
-          ) {
-            await fetchAndStore(SHELL_CACHE, assetUrl);
-          } else {
-            await fetchAndStore(ASSET_CACHE, assetUrl);
-          }
-        })
-      );
+    if (res && (res.ok || res.type === 'opaque')) {
+      await cache.put(url.href, res.clone());
+      return res;
     }
   } catch {
-    // Offline during install; keep existing cached shell intact
+    // Ignore individual failure so install never aborts
   }
-}
-
-async function refreshShellInBackground() {
-  try {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-    const res = await fetchWithTimeout('/index.html', { cache: 'no-cache' }, 4000);
-    if (res && res.ok) {
-      const shellCache = await caches.open(SHELL_CACHE);
-      await shellCache.put('/index.html', res.clone());
-      await shellCache.put('/', res.clone());
-
-      const html = await res.text();
-      const assetUrls = extractAssetUrlsFromHtml(html);
-      await Promise.all(
-        assetUrls.map(async (assetUrl) => {
-          const parsed = new URL(assetUrl);
-          if (parsed.origin !== self.location.origin) return;
-          const cache = await caches.open(
-            CORE_SHELL_PATH_SET.has(parsed.pathname) ? SHELL_CACHE : ASSET_CACHE
-          );
-          const existing = await cache.match(assetUrl, { ignoreSearch: true });
-          if (!existing) {
-            await fetchAndStore(
-              CORE_SHELL_PATH_SET.has(parsed.pathname) ? SHELL_CACHE : ASSET_CACHE,
-              assetUrl
-            );
-          }
-        })
-      );
-    }
-  } catch {
-    // Quietly ignore background refresh failures when offline
-  }
-}
-
-async function findCachedShell() {
-  const shellCache = await caches.open(SHELL_CACHE);
-  return (
-    (await shellCache.match('/index.html', { ignoreSearch: true })) ||
-    (await shellCache.match('/', { ignoreSearch: true })) ||
-    (await caches.match('/index.html', { ignoreSearch: true })) ||
-    (await caches.match('/', { ignoreSearch: true }))
-  );
+  return null;
 }
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    precacheAppShellAndBundles().then(() => self.skipWaiting())
+    (async () => {
+      try {
+        const cache = await caches.open(CACHE_NAME);
+        for (const path of PRECACHE_URLS) {
+          await safeCacheOne(cache, path);
+        }
+
+        // Also opportunistically cache assets referenced by index.html
+        try {
+          const indexRes = await fetch('./index.html', { cache: 'reload' });
+          if (indexRes && indexRes.ok) {
+            await cache.put('./index.html', indexRes.clone());
+            await cache.put('./', indexRes.clone());
+            const html = await indexRes.text();
+            const discovered = extractAssetUrlsFromHtml(html);
+            for (const assetUrl of discovered) {
+              await safeCacheOne(cache, assetUrl);
+            }
+          }
+        } catch {
+          // Ignore if offline during install
+        }
+      } catch {
+        // Never fail SW install
+      } finally {
+        await self.skipWaiting();
+      }
+    })()
   );
 });
 
 self.addEventListener('activate', (event) => {
-  const allowedCaches = new Set([SHELL_CACHE, ASSET_CACHE, FONT_CACHE]);
   event.waitUntil(
-    caches
-      .keys()
-      .then((keys) =>
-        Promise.all(
+    (async () => {
+      try {
+        const keys = await caches.keys();
+        await Promise.all(
           keys.map((key) => {
-            if (!allowedCaches.has(key)) {
+            if (key !== CACHE_NAME) {
               return caches.delete(key);
             }
             return Promise.resolve(false);
           })
-        )
-      )
-      .then(() => self.clients.claim())
+        );
+      } catch {
+        // Ignore cleanup errors
+      } finally {
+        await self.clients.claim();
+      }
+    })()
   );
 });
 
@@ -252,164 +126,163 @@ self.addEventListener('message', (event) => {
   const data = event.data;
   if (!data || data.type !== 'CACHE_URLS' || !Array.isArray(data.urls)) return;
 
-  const task = Promise.all(
-    data.urls.map(async (rawUrl) => {
-      if (typeof rawUrl !== 'string') return;
-      try {
-        const parsed = new URL(rawUrl, self.location.origin);
-        let targetCache = ASSET_CACHE;
-        if (isFontRequest(parsed)) {
-          targetCache = FONT_CACHE;
-        } else if (
-          parsed.origin === self.location.origin &&
-          CORE_SHELL_PATH_SET.has(parsed.pathname)
-        ) {
-          targetCache = SHELL_CACHE;
-        }
-        await fetchAndStore(targetCache, parsed.href);
-      } catch {
-        // Ignore bad URL
-      }
-    })
-  );
-
   event.waitUntil(
-    task.then(() => {
-      if (event.ports && event.ports[0]) {
-        event.ports[0].postMessage({ ok: true });
+    (async () => {
+      try {
+        const cache = await caches.open(CACHE_NAME);
+        for (const rawUrl of data.urls) {
+          if (typeof rawUrl === 'string') {
+            await safeCacheOne(cache, rawUrl);
+          }
+        }
+      } catch {
+        // Ignore
+      } finally {
+        if (event.ports && event.ports[0]) {
+          event.ports[0].postMessage({ ok: true });
+        }
       }
-    })
+    })()
   );
 });
 
 self.addEventListener('fetch', (event) => {
-  const { request } = event;
-  if (request.method !== 'GET') return;
+  if (event.request.method !== 'GET') return;
 
-  const url = new URL(request.url);
+  let url;
+  try {
+    url = new URL(event.request.url);
+  } catch {
+    return;
+  }
+
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+
+  // Never intercept Gemini API calls — go straight to network
   if (url.hostname === 'generativelanguage.googleapis.com') return;
 
-  // 1. Navigation requests: Instant Cache-First / Stale-While-Revalidate for 0ms offline cold launch
-  if (request.mode === 'navigate' || request.destination === 'document') {
+  // 1. Navigation requests: Instant Cache-First with background refresh + safe 503 fallback
+  if (event.request.mode === 'navigate' || event.request.destination === 'document') {
     event.respondWith(
       (async () => {
-        const cachedShell = await findCachedShell();
-        if (cachedShell) {
-          event.waitUntil(refreshShellInBackground());
-          return cachedShell;
-        }
-
-        // First visit (no cached shell yet): strict 1.5s network timeout with cache fallback
         try {
-          const networkResponse = await fetchWithTimeout(request, undefined, 1500);
-          if (networkResponse && networkResponse.ok) {
-            const shellCache = await caches.open(SHELL_CACHE);
-            shellCache.put('/index.html', networkResponse.clone());
-            shellCache.put('/', networkResponse.clone());
-            return networkResponse;
+          const cached =
+            (await caches.match(event.request, { ignoreSearch: true })) ||
+            (await caches.match('./index.html', { ignoreSearch: true })) ||
+            (await caches.match('/index.html', { ignoreSearch: true })) ||
+            (await caches.match('/', { ignoreSearch: true }));
+
+          if (cached) {
+            event.waitUntil(
+              fetch(event.request)
+                .then(async (netRes) => {
+                  if (netRes && netRes.ok) {
+                    const cache = await caches.open(CACHE_NAME);
+                    await cache.put('./index.html', netRes.clone());
+                    await cache.put('/', netRes.clone());
+                  }
+                })
+                .catch(() => {})
+            );
+            return cached;
           }
+
+          const netRes = await fetch(event.request);
+          if (netRes && netRes.ok) {
+            try {
+              const cache = await caches.open(CACHE_NAME);
+              await cache.put(event.request, netRes.clone());
+              await cache.put('./index.html', netRes.clone());
+              await cache.put('/', netRes.clone());
+            } catch {
+              // Ignore cache write errors
+            }
+          }
+          if (netRes) return netRes;
         } catch {
-          // Timeout or offline — fall through to final cache check
+          // Network failed; try cached shell one last time before 503 fallback
+          try {
+            const fallback =
+              (await caches.match('./index.html', { ignoreSearch: true })) ||
+              (await caches.match('/', { ignoreSearch: true }));
+            if (fallback) return fallback;
+          } catch {
+            // Ignore
+          }
         }
 
-        const fallbackShell = await findCachedShell();
-        if (fallbackShell) return fallbackShell;
-
-        return new Response('Offline — cached app shell unavailable.', {
+        return new Response('Offline - please connect once to cache.', {
           status: 503,
-          statusText: 'Offline',
-          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
         });
       })()
     );
     return;
   }
 
-  // 2. External Fonts & Font Files: Cache-First with non-blocking 200 OK CSS fallback when offline
+  // 2. External Fonts (Google Fonts / Kalpurush CDN): Cache-First with non-blocking 200 OK CSS fallback
   if (isFontRequest(url)) {
     event.respondWith(
       (async () => {
-        const fontCache = await caches.open(FONT_CACHE);
-        const cached =
-          (await fontCache.match(request, { ignoreSearch: true })) ||
-          (await caches.match(request, { ignoreSearch: true }));
-
-        if (cached) {
-          event.waitUntil(
-            fetchWithTimeout(request, undefined, 5000)
-              .then((response) => {
-                if (response && (response.ok || response.type === 'opaque')) {
-                  return fontCache.put(request, response.clone());
-                }
-                return undefined;
-              })
-              .catch(() => undefined)
-          );
-          return cached;
-        }
-
         try {
-          const netRes = await fetchWithTimeout(request, undefined, 3000);
+          const cached = await caches.match(event.request, { ignoreSearch: true });
+          if (cached) return cached;
+
+          const netRes = await fetch(event.request);
           if (netRes && (netRes.ok || netRes.type === 'opaque')) {
-            await fontCache.put(request, netRes.clone());
+            try {
+              const cache = await caches.open(CACHE_NAME);
+              await cache.put(event.request, netRes.clone());
+            } catch {
+              // Ignore cache write errors
+            }
             return netRes;
           }
         } catch {
-          // Offline / blocked external font request
+          // Offline or blocked font request
         }
 
-        if (isFontCssRequest(url, request)) {
-          return new Response('', {
-            status: 200,
-            headers: { 'Content-Type': 'text/css; charset=utf-8' },
-          });
-        }
-
-        return new Response('', { status: 200 });
+        return new Response('', {
+          status: 200,
+          headers: { 'Content-Type': 'text/css; charset=utf-8' },
+        });
       })()
     );
     return;
   }
 
-  // 3. Same-origin /assets/* (JS, CSS, SVG, PNG, WOFF2) & static assets: Cache-First
-  if (url.origin === self.location.origin || isStaticAsset(url)) {
+  // 3. Same-Origin Static Assets (JS, CSS, SVG, PNG, Fonts): Cache-First, never reject
+  if (url.origin === self.location.origin) {
     event.respondWith(
       (async () => {
-        const targetCacheName =
-          url.origin === self.location.origin && CORE_SHELL_PATH_SET.has(url.pathname)
-            ? SHELL_CACHE
-            : ASSET_CACHE;
-        const targetCache = await caches.open(targetCacheName);
-        const cached =
-          (await targetCache.match(request, { ignoreSearch: true })) ||
-          (await caches.match(request, { ignoreSearch: true }));
-
-        if (cached) {
-          event.waitUntil(
-            fetchWithTimeout(request, undefined, 5000)
-              .then((response) => {
-                if (response && (response.ok || response.type === 'opaque')) {
-                  return targetCache.put(request, response.clone());
-                }
-                return undefined;
-              })
-              .catch(() => undefined)
-          );
-          return cached;
-        }
-
         try {
-          const netRes = await fetchWithTimeout(request, undefined, 5000);
-          if (netRes && (netRes.ok || netRes.type === 'opaque')) {
-            await targetCache.put(request, netRes.clone());
-            return netRes;
+          const cached = await caches.match(event.request, { ignoreSearch: true });
+          if (cached) return cached;
+
+          const netRes = await fetch(event.request);
+          if (netRes && netRes.ok) {
+            try {
+              const cache = await caches.open(CACHE_NAME);
+              await cache.put(event.request, netRes.clone());
+            } catch {
+              // Ignore cache write errors
+            }
           }
+          if (netRes) return netRes;
         } catch {
-          // Offline and not in cache
+          // Offline and uncached
         }
 
-        return Response.error();
+        const isCss = /\.css(?:\?|$)/i.test(url.pathname);
+        return new Response('', {
+          status: isCss ? 200 : 504,
+          statusText: isCss ? 'OK' : 'Offline',
+          headers: {
+            'Content-Type': isCss
+              ? 'text/css; charset=utf-8'
+              : 'text/plain; charset=utf-8',
+          },
+        });
       })()
     );
   }

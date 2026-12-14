@@ -1,7 +1,4 @@
-const CACHE_VERSION = 'jobprep-bd-v4';
-const SHELL_CACHE = `${CACHE_VERSION}-shell`;
-const ASSET_CACHE = `${CACHE_VERSION}-assets`;
-const FONT_CACHE = `${CACHE_VERSION}-fonts`;
+const CACHE_NAME = 'job-prep-v3';
 
 const CORE_SHELL_URLS = [
   '/',
@@ -65,12 +62,11 @@ function extractFontUrlsFromCss(cssText: string, baseUrl: string): string[] {
   return Array.from(urls);
 }
 
-async function cacheSingleUrl(cacheName: string, urlStr: string): Promise<Response | null> {
+async function cacheSingleUrl(cache: Cache, urlStr: string): Promise<Response | null> {
   try {
     const url = new URL(urlStr, window.location.origin);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
 
-    const cache = await caches.open(cacheName);
     let response: Response | null = null;
 
     try {
@@ -96,17 +92,9 @@ async function cacheSingleUrl(cacheName: string, urlStr: string): Promise<Respon
 export async function getCachedAssetCount(): Promise<number> {
   if (typeof window === 'undefined' || !('caches' in window)) return 0;
   try {
-    const keys = await caches.keys();
-    const targetKeys = keys.filter((k) => k.startsWith(CACHE_VERSION));
-    const uniqueUrls = new Set<string>();
-    for (const key of targetKeys) {
-      const cache = await caches.open(key);
-      const reqs = await cache.keys();
-      for (const req of reqs) {
-        uniqueUrls.add(req.url);
-      }
-    }
-    return uniqueUrls.size;
+    const cache = await caches.open(CACHE_NAME);
+    const reqs = await cache.keys();
+    return new Set(reqs.map((r) => r.url)).size;
   } catch {
     return 0;
   }
@@ -159,11 +147,9 @@ export async function saveAllFilesForOffline(): Promise<{
     return { cachedCount: 0, offlineReady: false };
   }
 
+  const cache = await caches.open(CACHE_NAME);
   const urlSet = new Set<string>(collectPageResourceUrls());
-  const shellSet = new Set(CORE_SHELL_URLS.map((p) => new URL(p, window.location.origin).href));
 
-  // Explicitly fetch & cache '/', '/index.html', '/manifest.json' in SHELL_CACHE
-  const shellCache = await caches.open(SHELL_CACHE);
   const indexUrl = new URL('/index.html', window.location.origin).href;
   const rootUrl = new URL('/', window.location.origin).href;
   const manifestUrl = new URL('/manifest.json', window.location.origin).href;
@@ -171,8 +157,8 @@ export async function saveAllFilesForOffline(): Promise<{
   try {
     const indexRes = await fetch(indexUrl, { cache: 'no-cache' });
     if (indexRes && indexRes.ok) {
-      await shellCache.put(indexUrl, indexRes.clone());
-      await shellCache.put(rootUrl, indexRes.clone());
+      await cache.put(indexUrl, indexRes.clone());
+      await cache.put(rootUrl, indexRes.clone());
       const html = await indexRes.text();
       for (const u of extractAssetUrlsFromHtml(html)) {
         urlSet.add(u);
@@ -182,27 +168,22 @@ export async function saveAllFilesForOffline(): Promise<{
     // Fall back to direct cacheSingleUrl attempts below
   }
 
-  await cacheSingleUrl(SHELL_CACHE, rootUrl);
-  await cacheSingleUrl(SHELL_CACHE, manifestUrl);
+  await cacheSingleUrl(cache, rootUrl);
+  await cacheSingleUrl(cache, manifestUrl);
 
   const allUrls = Array.from(urlSet);
 
   await Promise.all(
     allUrls.map(async (urlStr) => {
-      if (shellSet.has(urlStr)) {
-        await cacheSingleUrl(SHELL_CACHE, urlStr);
-        return;
-      }
-
       if (isFontUrl(urlStr)) {
-        const res = await cacheSingleUrl(FONT_CACHE, urlStr);
+        const res = await cacheSingleUrl(cache, urlStr);
         if (res && res.ok) {
           try {
             const text = await res.clone().text();
             if (text.includes('@font-face') || text.includes('url(')) {
               const fontFiles = extractFontUrlsFromCss(text, urlStr);
               await Promise.all(
-                fontFiles.map((fUrl) => cacheSingleUrl(FONT_CACHE, fUrl))
+                fontFiles.map((fUrl) => cacheSingleUrl(cache, fUrl))
               );
             }
           } catch {
@@ -212,7 +193,7 @@ export async function saveAllFilesForOffline(): Promise<{
         return;
       }
 
-      await cacheSingleUrl(ASSET_CACHE, urlStr);
+      await cacheSingleUrl(cache, urlStr);
     })
   );
 
